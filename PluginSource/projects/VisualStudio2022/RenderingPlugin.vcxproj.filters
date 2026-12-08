@@ -1,8 +1,12 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
+    <ClInclude Include="..\..\source\FrameQueue.h" />
     <ClInclude Include="..\..\source\PlatformBase.h" />
+    <ClInclude Include="..\..\source\PluginLog.h" />
     <ClInclude Include="..\..\source\RenderAPI.h" />
+    <ClInclude Include="..\..\source\RenderingPluginInterface.h" />
+    <ClInclude Include="..\..\source\StreamDecoder.h" />
     <ClInclude Include="..\..\source\Unity\IUnityGraphics.h">
       <Filter>Unity</Filter>
     </ClInclude>
@@ -27,19 +31,20 @@
     <ClInclude Include="..\..\source\gl3w\glcorearb.h">
       <Filter>gl3w</Filter>
     </ClInclude>
-    <ClInclude Include="..\..\source\RenderingPluginInterface.h" />
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="..\..\source\Insta360.cpp" />
+    <ClCompile Include="..\..\source\PluginLog.cpp" />
     <ClCompile Include="..\..\source\RenderAPI.cpp" />
     <ClCompile Include="..\..\source\RenderAPI_D3D11.cpp" />
-    <ClCompile Include="..\..\source\RenderAPI_OpenGLCoreES.cpp" />
-    <ClCompile Include="..\..\source\RenderingPlugin.cpp" />
     <ClCompile Include="..\..\source\RenderAPI_D3D12.cpp" />
+    <ClCompile Include="..\..\source\RenderAPI_OpenGLCoreES.cpp" />
     <ClCompile Include="..\..\source\RenderAPI_Vulkan.cpp" />
+    <ClCompile Include="..\..\source\RenderingPlugin.cpp" />
+    <ClCompile Include="..\..\source\StreamDecoder.cpp" />
     <ClCompile Include="..\..\source\gl3w\gl3w.c">
       <Filter>gl3w</Filter>
     </ClCompile>
-    <ClCompile Include="..\..\source\Insta360.cpp" />
   </ItemGroup>
   <ItemGroup>
     <Filter Include="Unity">

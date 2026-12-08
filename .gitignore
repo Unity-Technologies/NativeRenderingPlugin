@@ -24,4 +24,8 @@ PluginSource/projects/Android/obj/*
 PluginSource/source/*.o
 PluginSource/ffmpeg-7.1-full_build-shared
 PluginSource/WindowsSDK20241126
+PluginSource/third_party
 PluginSource/projects/VisualStudio2022/packages
+Windows_CameraSDK-*.zip
+UnityProject/Assets/Plugins/x86_64/
+UnityProject/Assets/Plugins/x86_64.meta
