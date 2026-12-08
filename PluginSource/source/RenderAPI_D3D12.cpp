@@ -322,6 +322,7 @@ public:
     virtual void DrawSimpleTriangles(const float worldMatrix[16], int triangleCount, const void* verticesFloat3Byte4) override;
 
     // These demonstrate how to submit work via ExecuteCommandList
+    bool UploadNV12TextureForStream(int index, void* yHandle, void* uvHandle, int width, int height, const uint8_t* yData, int yStride, const uint8_t* uvData, int uvStride) override;
     virtual void* BeginModifyTexture(void* textureHandle, int textureWidth, int textureHeight, int* outRowPitch) override;
     virtual void EndModifyTexture(void* textureHandle, int textureWidth, int textureHeight, int rowPitch, void* dataPtr) override;
     virtual void* BeginModifyVertexBuffer(void* bufferHandle, size_t* outBufferSize) override;
@@ -1390,6 +1391,108 @@ DXGI_FORMAT RenderAPI_D3D12::typeless_fmt_to_typed(DXGI_FORMAT format)
         default:
             return format;
      }
+}
+
+bool RenderAPI_D3D12::UploadNV12TextureForStream(int index, void* yHandle, void* uvHandle, int width, int height, const uint8_t* yData, int yStride, const uint8_t* uvData, int uvStride)
+{
+    if (index < 0 || index >= 2 || !yHandle || !uvHandle || !yData || !uvData || width <= 0 || height <= 0)
+        return false;
+    const int uvW = width / 2 + width % 2;
+    const int uvH = height / 2 + height % 2;
+    if (yStride < width || uvStride / 2 < uvW) return false;
+
+    auto& slot = m_textureUploads[index];
+    if (!s_d3d12 || !m_are_resources_initialized || slot.isMapped || !slot.cmdAllocator) return false;
+    auto* device = s_d3d12->GetDevice();
+    ID3D12Resource* resources[] = {static_cast<ID3D12Resource*>(yHandle), static_cast<ID3D12Resource*>(uvHandle)};
+    const UINT widths[] = {UINT(width), UINT(uvW)};
+    const UINT heights[] = {UINT(height), UINT(uvH)};
+    const UINT rowSizes[] = {UINT(width), UINT(uvW) * 2};
+    const UINT strides[] = {UINT(yStride), UINT(uvStride)};
+    const uint8_t* sources[] = {yData, uvData};
+    D3D12_RESOURCE_DESC desc[] = {resources[0]->GetDesc(), resources[1]->GetDesc()};
+    for (int i = 0; i < 2; ++i)
+        if (desc[i].Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc[i].SampleDesc.Count != 1 ||
+            desc[i].Width != widths[i] || desc[i].Height != heights[i]) return false;
+    wait_for_unity_frame_fence(slot.fenceValue);
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp[2]{};
+    UINT64 total = 0;
+    for (int i = 0; i < 2; ++i)
+    {
+        const UINT64 offset = (total + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1) &
+            ~UINT64(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1);
+        UINT rows;
+        UINT64 rowBytes, bytes;
+        device->GetCopyableFootprints(&desc[i], 0, 1, offset, &fp[i], &rows, &rowBytes, &bytes);
+        if (rows != heights[i] || rowBytes != rowSizes[i]) return false;
+        total = offset + bytes;
+    }
+    if (!get_upload_resource(&slot.uploadBuffer, total, D3D12_UPLOAD_HEAP_TEXTURE_BUFFER_NAME)) return false;
+    D3D12_RANGE readRange{0, 0};
+    void* mapped;
+    if (FAILED(slot.uploadBuffer->Map(0, &readRange, &mapped))) return false;
+    for (int i = 0; i < 2; ++i)
+    {
+        auto* dst = static_cast<uint8_t*>(mapped) + fp[i].Offset;
+        const UINT pitch = fp[i].Footprint.RowPitch;
+        if (pitch == strides[i] && pitch == rowSizes[i])
+            memcpy(dst, sources[i], size_t(pitch) * heights[i]);
+        else
+            for (UINT row = 0; row < heights[i]; ++row)
+                memcpy(dst + size_t(row) * pitch, sources[i] + size_t(row) * strides[i], rowSizes[i]);
+    }
+    slot.uploadBuffer->Unmap(0, nullptr);
+    if (!slot.cmdList)
+    {
+        if (FAILED(s_d3d12->GetDevice()->CreateCommandList(
+                0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.cmdAllocator, nullptr, IID_PPV_ARGS(&slot.cmdList))))
+            return false;
+        if (FAILED(slot.cmdList->Close()))
+        {
+            SAFE_RELEASE(slot.cmdList);
+            return false;
+        }
+    }
+
+    if (FAILED(slot.cmdAllocator->Reset())) return false;
+    if (FAILED(slot.cmdList->Reset(slot.cmdAllocator, nullptr)))
+    {
+        SAFE_RELEASE(slot.cmdList);
+        return false;
+    }
+
+    D3D12_RESOURCE_BARRIER barriers[2]{};
+    UnityGraphicsD3D12ResourceState states[2]{};
+    for (int i = 0; i < 2; ++i)
+    {
+        barriers[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barriers[i].Transition.pResource = resources[i];
+        barriers[i].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+        barriers[i].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+        states[i].resource = resources[i];
+        states[i].expected = states[i].current = D3D12_RESOURCE_STATE_COMMON;
+    }
+    slot.cmdList->ResourceBarrier(2, barriers);
+    for (int i = 0; i < 2; ++i)
+    {
+        D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
+        src.pResource = slot.uploadBuffer;
+        src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        src.PlacedFootprint = fp[i];
+        dst.pResource = resources[i];
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        slot.cmdList->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        barriers[i].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        barriers[i].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+    }
+    slot.cmdList->ResourceBarrier(2, barriers);
+    if (FAILED(slot.cmdList->Close()))
+    {
+        SAFE_RELEASE(slot.cmdList);
+        return false;
+    }
+    slot.fenceValue = submit_cmd_to_unity_worker(slot.cmdList, states, 2);
+    return true;
 }
 
 void* RenderAPI_D3D12::BeginModifyTexture(void* handle, int w, int h, int* pitch)

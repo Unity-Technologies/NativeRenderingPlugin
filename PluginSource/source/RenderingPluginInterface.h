@@ -8,7 +8,7 @@
 #include <vector>
 
 // ============================================================================
-// Shared C ABI / Internal Contracts for Insta360StreamPlugin
+// Shared C ABI / Internal Contracts for Insta360StreamPlugin (P0~P2)
 // ============================================================================
 
 enum Insta360StreamIndex : int
@@ -42,6 +42,19 @@ enum Insta360CodecType : int
     INSTA360_CODEC_H265 = 1
 };
 
+enum Insta360PixelFormat : int
+{
+    INSTA360_FMT_RGBA = 0,
+    INSTA360_FMT_NV12 = 1
+};
+
+enum Insta360ColorSpace : int
+{
+    INSTA360_CS_BT709 = 0,
+    INSTA360_CS_BT601 = 1,
+    INSTA360_CS_BT2020 = 2
+};
+
 enum Insta360LogLevel : int
 {
     INSTA360_LOG_DEBUG = 0,
@@ -65,13 +78,23 @@ struct Insta360StreamStats
 
 typedef void (UNITY_INTERFACE_API *Insta360LogCallback)(int level, const char* message);
 
-// Internal decoded RGBA frame buffer (top-to-bottom already flipped for Unity Texture2D)
+// Internal decoded frame buffer supporting both legacy RGBA (vertically flipped)
+// and P2 NV12 (unflipped Y R8 + interleaved UV R8G8, flipped & color-converted in GPU shader).
 struct DecodedFrameBuffer
 {
-    std::vector<uint8_t> rgbaData;
+    std::vector<uint8_t> rgbaData;  // Used when format == INSTA360_FMT_RGBA (stride * height)
+    std::vector<uint8_t> yData;     // Used when format == INSTA360_FMT_NV12 (yStride * height)
+    std::vector<uint8_t> uvData;    // Used when format == INSTA360_FMT_NV12 (uvStride * uvHeight)
     int width = 0;
     int height = 0;
-    int stride = 0; // bytes per row (width * 4)
+    int stride = 0;       // RGBA bytes per row (width * 4)
+    int yStride = 0;      // NV12 Y bytes per row (width)
+    int uvStride = 0;     // NV12 UV bytes per row (uvWidth * 2)
+    int uvWidth = 0;      // (width + 1) / 2
+    int uvHeight = 0;     // (height + 1) / 2
+    int format = INSTA360_FMT_RGBA;     // Insta360PixelFormat
+    int colorSpace = INSTA360_CS_BT709; // Insta360ColorSpace
+    int fullRange = 0;                  // 0 = limited (MPEG), 1 = full (JPEG)
     int64_t timestampMs = 0;
     uint64_t frameIndex = 0;
 };
@@ -97,6 +120,11 @@ extern "C"
         int preferredBackend);
     void UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API StopStream();
 
+    // Output pixel format & color metadata (P2 NV12)
+    int  UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API SetStreamOutputFormat(int format);
+    int  UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API GetStreamOutputFormat();
+    int  UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API GetStreamColorInfo(int streamIndex, int* outColorSpace, int* outFullRange);
+
     // Diagnostics & dynamic resolution query
     int  UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API GetStreamState();
     int  UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API GetStreamResolution(int streamIndex, int* outWidth, int* outHeight);
@@ -113,6 +141,7 @@ extern "C"
 
     // Texture registration (implemented in RenderingPlugin.cpp)
     void UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API SetStreamTextureFromUnity(int streamIndex, void* textureHandle, int w, int h);
+    void UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API SetStreamNV12TexturesFromUnity(int streamIndex, void* yTextureHandle, void* uvTextureHandle, int w, int h);
     void UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API SetTextureFromUnity(void* textureHandle, int w, int h);
     void UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API SetTexture2FromUnity(void* textureHandle, int w, int h);
 

@@ -17,7 +17,7 @@ public:
     ~StreamDecoder();
 
     bool Start(int streamIndex, Insta360CodecType codec, Insta360HwBackend preferredBackend,
-        bool allowFallback = true);
+        bool allowFallback = true, Insta360PixelFormat outputFormat = INSTA360_FMT_RGBA);
     bool EnqueuePacket(const uint8_t* data, size_t size, int64_t timestampMs);
     bool Flush(int timeoutMs = 2000);
     void Stop();
@@ -76,6 +76,7 @@ private:
     AVFrame* frame_ = nullptr;
     AVFrame* swFrame_ = nullptr;
     SwsContext* sws_ = nullptr;
+    Insta360PixelFormat outputFormat_ = INSTA360_FMT_RGBA;
     int nextBackend_ = INSTA360_HW_SOFTWARE;
     int lastBackend_ = INSTA360_HW_SOFTWARE;
     Insta360HwBackend openedBackend_ = INSTA360_HW_SOFTWARE;

@@ -100,6 +100,7 @@ private:
 
 std::mutex lifecycleMutex;
 std::atomic<Insta360StreamState> state{INSTA360_STATE_IDLE};
+std::atomic<int> preferredOutputFormat{INSTA360_FMT_RGBA};
 std::array<StreamDecoder, INSTA360_STREAM_COUNT> decoders;
 Recording recording;
 std::shared_ptr<ins_camera::Camera> camera;
@@ -144,9 +145,10 @@ private:
 
 bool StartDecoders(Insta360CodecType codec, Insta360HwBackend backend)
 {
+    const auto outputFormat = static_cast<Insta360PixelFormat>(preferredOutputFormat.load());
     for (int i = 0; i < INSTA360_STREAM_COUNT; ++i)
     {
-        if (!decoders[i].Start(i, codec, backend))
+        if (!decoders[i].Start(i, codec, backend, true, outputFormat))
             return false;
     }
     return true;
@@ -291,6 +293,28 @@ extern "C" void UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API StopStream()
     }
     if (!stopped)
         LogMessage(INSTA360_LOG_WARNING, "The camera reported an error during shutdown.");
+}
+
+extern "C" int UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API SetStreamOutputFormat(int format)
+{
+    std::lock_guard<std::mutex> lock(lifecycleMutex);
+    if (state != INSTA360_STATE_IDLE || (format != INSTA360_FMT_RGBA && format != INSTA360_FMT_NV12))
+        return -1;
+    preferredOutputFormat.store(format);
+    return 0;
+}
+
+extern "C" int UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API GetStreamOutputFormat()
+{
+    return preferredOutputFormat.load();
+}
+
+extern "C" int UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API GetStreamColorInfo(
+    int streamIndex, int* outColorSpace, int* outFullRange)
+{
+    if (!ValidStream(streamIndex) || !outColorSpace || !outFullRange)
+        return -1;
+    return decoders[streamIndex].GetFrameQueue().GetLatestColorInfo(*outColorSpace, *outFullRange) ? 0 : -1;
 }
 
 extern "C" int UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API GetStreamState()

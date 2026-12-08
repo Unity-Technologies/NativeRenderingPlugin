@@ -3,6 +3,7 @@
 #include "Unity/IUnityGraphics.h"
 
 #include <stddef.h>
+#include <stdint.h>
 
 struct IUnityInterfaces;
 
@@ -22,12 +23,11 @@ public:
 	// Sample geometry draw (kept for compatibility with sample backends)
 	virtual void DrawSimpleTriangles(const float worldMatrix[16], int triangleCount, const void* verticesFloat3Byte4) = 0;
 
-	// Single-stream texture modification interface (implemented by all backends)
+	// Single-stream RGBA texture modification interface (implemented by all backends)
 	virtual void* BeginModifyTexture(void* textureHandle, int textureWidth, int textureHeight, int* outRowPitch) = 0;
 	virtual void EndModifyTexture(void* textureHandle, int textureWidth, int textureHeight, int rowPitch, void* dataPtr) = 0;
 
-	// Multi-stream texture modification interface with safe abort support.
-	// Backends with per-stream command lists/upload buffers (e.g. D3D12) override these.
+	// Multi-stream RGBA texture modification interface with safe abort support.
 	virtual void* BeginModifyTextureForStream(int /*streamIndex*/, void* textureHandle, int textureWidth, int textureHeight, int* outRowPitch)
 	{
 		return BeginModifyTexture(textureHandle, textureWidth, textureHeight, outRowPitch);
@@ -39,6 +39,22 @@ public:
 	}
 	virtual void AbortModifyTextureForStream(int /*streamIndex*/, void* /*textureHandle*/, void* /*dataPtr*/)
 	{
+	}
+
+	// Multi-stream dual-plane NV12 texture upload (Y = R8_UNORM width x height, UV = R8G8_UNORM uvW x uvH).
+	// Backends with native NV12 plane upload (D3D12, D3D11) override this to upload both planes efficiently.
+	virtual bool UploadNV12TextureForStream(
+		int /*streamIndex*/,
+		void* /*yTextureHandle*/,
+		void* /*uvTextureHandle*/,
+		int /*width*/,
+		int /*height*/,
+		const uint8_t* /*yData*/,
+		int /*yStride*/,
+		const uint8_t* /*uvData*/,
+		int /*uvStride*/)
+	{
+		return false;
 	}
 
 	// Vertex buffer modification (sample compatibility)

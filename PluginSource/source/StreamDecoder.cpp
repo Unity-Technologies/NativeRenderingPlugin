@@ -27,6 +27,63 @@ int SwsColorspace(AVColorSpace colorspace)
     }
 }
 
+Insta360ColorSpace StreamColorspace(int swsColorspace)
+{
+    switch (swsColorspace)
+    {
+        case SWS_CS_FCC:
+        case SWS_CS_ITU601:
+        case SWS_CS_SMPTE240M: return INSTA360_CS_BT601;
+        case SWS_CS_BT2020: return INSTA360_CS_BT2020;
+        default: return INSTA360_CS_BT709;
+    }
+}
+
+bool HasPlane(const AVFrame& frame, int plane, int rowBytes)
+{
+    const int stride = frame.linesize[plane];
+    return frame.data[plane] && (stride >= rowBytes || stride <= -rowBytes);
+}
+
+void CopyPlane(uint8_t* dst, const uint8_t* src, int srcStride, int rowBytes, int height)
+{
+    if (srcStride == rowBytes)
+    {
+        std::memcpy(dst, src, static_cast<size_t>(rowBytes) * height);
+        return;
+    }
+    for (int row = 0; row < height; ++row)
+        std::memcpy(dst + static_cast<size_t>(row) * rowBytes,
+            src + static_cast<ptrdiff_t>(row) * srcStride, rowBytes);
+}
+
+bool CopyNV12(const AVFrame& source, bool planar, DecodedFrameBuffer& output)
+{
+    if (!HasPlane(source, 0, output.yStride) ||
+        !HasPlane(source, 1, planar ? output.uvWidth : output.uvStride) ||
+        (planar && !HasPlane(source, 2, output.uvWidth)))
+        return false;
+
+    CopyPlane(output.yData.data(), source.data[0], source.linesize[0], output.yStride, output.height);
+    if (!planar)
+    {
+        CopyPlane(output.uvData.data(), source.data[1], source.linesize[1], output.uvStride, output.uvHeight);
+        return true;
+    }
+    for (int row = 0; row < output.uvHeight; ++row)
+    {
+        const auto* u = source.data[1] + static_cast<ptrdiff_t>(row) * source.linesize[1];
+        const auto* v = source.data[2] + static_cast<ptrdiff_t>(row) * source.linesize[2];
+        auto* uv = output.uvData.data() + static_cast<size_t>(row) * output.uvStride;
+        for (int x = 0; x < output.uvWidth; ++x)
+        {
+            uv[2 * x] = u[x];
+            uv[2 * x + 1] = v[x];
+        }
+    }
+    return true;
+}
+
 bool ContainsParameterSetNal(const uint8_t* data, size_t size, bool isHevc)
 {
     if (!data || size < 4)
@@ -75,14 +132,16 @@ StreamDecoder::~StreamDecoder()
 }
 
 bool StreamDecoder::Start(int streamIndex, Insta360CodecType codec, Insta360HwBackend preferredBackend,
-    bool allowFallback)
+    bool allowFallback, Insta360PixelFormat outputFormat)
 {
     std::lock_guard<std::mutex> lifecycle(lifecycleMutex_);
     if (worker_.joinable() || streamIndex < 0 || streamIndex >= INSTA360_STREAM_COUNT ||
         (codec != INSTA360_CODEC_H264 && codec != INSTA360_CODEC_H265) ||
-        preferredBackend < INSTA360_HW_AUTO || preferredBackend > INSTA360_HW_SOFTWARE)
+        preferredBackend < INSTA360_HW_AUTO || preferredBackend > INSTA360_HW_SOFTWARE ||
+        (outputFormat != INSTA360_FMT_RGBA && outputFormat != INSTA360_FMT_NV12))
         return false;
 
+    outputFormat_ = outputFormat;
     codec_ = avcodec_find_decoder(codec == INSTA360_CODEC_H265 ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264);
     nextBackend_ = preferredBackend == INSTA360_HW_AUTO ? INSTA360_HW_CUDA : preferredBackend;
     lastBackend_ = preferredBackend == INSTA360_HW_AUTO || allowFallback ? INSTA360_HW_SOFTWARE : nextBackend_;
@@ -417,28 +476,52 @@ bool StreamDecoder::PublishFrame()
 
     const int width = source->width;
     const int height = source->height;
-    sws_ = sws_getCachedContext(sws_, width, height, format, width, height, AV_PIX_FMT_RGBA,
-        SWS_BILINEAR, nullptr, nullptr, nullptr);
-    if (!sws_)
-        return false;
-    const int* coefficients = sws_getCoefficients(SwsColorspace(frame_->colorspace));
-    if (sws_setColorspaceDetails(sws_, coefficients, fullRange, coefficients, 1, 0, 1 << 16, 1 << 16) < 0)
-        return false;
-
-    auto output = frames_.AcquireWriteBuffer(width, height);
+    const auto colorspace = source->colorspace != AVCOL_SPC_UNSPECIFIED ? source->colorspace : frame_->colorspace;
+    const int swsColorspace = SwsColorspace(colorspace);
+    const bool nv12 = outputFormat_ == INSTA360_FMT_NV12;
+    auto output = frames_.AcquireWriteBuffer(width, height, outputFormat_);
     if (!output)
         return false;
-    uint8_t* destination[] = {
-        output->rgbaData.data() + static_cast<size_t>(height - 1) * output->stride, nullptr, nullptr, nullptr
-    };
-    const int strides[] = {-output->stride, 0, 0, 0};
-    if (sws_scale(sws_, source->data, source->linesize, 0, height, destination, strides) != height)
+
+    bool converted = false;
+    if (nv12 && (format == AV_PIX_FMT_NV12 || format == AV_PIX_FMT_YUV420P))
+    {
+        converted = CopyNV12(*source, format == AV_PIX_FMT_YUV420P, *output);
+    }
+    else
+    {
+        // FFmpeg's unscaled high-bit-depth semiplanar converter can misread tail samples.
+        double identityCoefficients[] = {0.0, 1.0, 0.0};
+        SwsVector identity{identityCoefficients, 3};
+        SwsFilter identityFilter{&identity, nullptr, nullptr, nullptr};
+        const auto* descriptor = nv12 ? av_pix_fmt_desc_get(format) : nullptr;
+        const bool shiftedSemiplanar = descriptor && descriptor->nb_components == 3 &&
+            descriptor->comp[0].shift > 0 && descriptor->comp[0].plane != descriptor->comp[1].plane &&
+            descriptor->comp[1].plane == descriptor->comp[2].plane;
+        sws_ = sws_getCachedContext(sws_, width, height, format, width, height,
+            nv12 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_RGBA, SWS_BILINEAR,
+            shiftedSemiplanar ? &identityFilter : nullptr, nullptr, nullptr);
+        const int* coefficients = sws_getCoefficients(swsColorspace);
+        if (sws_ && sws_setColorspaceDetails(sws_, coefficients, fullRange, coefficients,
+                !nv12 || fullRange, 0, 1 << 16, 1 << 16) >= 0)
+        {
+            uint8_t* destination[] = {
+                nv12 ? output->yData.data() : output->rgbaData.data() + static_cast<size_t>(height - 1) * output->stride,
+                nv12 ? output->uvData.data() : nullptr, nullptr, nullptr
+            };
+            const int strides[] = {nv12 ? output->yStride : -output->stride, output->uvStride, 0, 0};
+            converted = sws_scale(sws_, source->data, source->linesize, 0, height, destination, strides) == height;
+        }
+    }
+    if (!converted)
     {
         frames_.Recycle(std::move(output));
         return false;
     }
 
     const auto timestamp = frame_->best_effort_timestamp;
+    output->colorSpace = StreamColorspace(swsColorspace);
+    output->fullRange = fullRange;
     output->timestampMs = timestamp == AV_NOPTS_VALUE ? 0 : timestamp;
     output->frameIndex = frames_.GetProducedCount() - producedAtStart_ + 1;
     frames_.PushReady(std::move(output));

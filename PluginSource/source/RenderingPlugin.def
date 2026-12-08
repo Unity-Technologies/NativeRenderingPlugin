@@ -10,6 +10,7 @@ EXPORTS
    SetTextureFromUnity
    SetTexture2FromUnity
    SetStreamTextureFromUnity
+   SetStreamNV12TexturesFromUnity
    SetMeshBuffersFromUnity
    GetRenderEventFunc
    GetRenderTexture
@@ -22,6 +23,9 @@ EXPORTS
    StartStream
    StartStreamWithConfig
    StopStream
+   SetStreamOutputFormat
+   GetStreamOutputFormat
+   GetStreamColorInfo
    GetStreamState
    GetStreamResolution
    GetActiveDecoderBackend

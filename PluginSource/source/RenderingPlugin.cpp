@@ -24,7 +24,7 @@ extern "C" void UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API SetTimeFromUnity (flo
 // --------------------------------------------------------------------------
 // SetTextureFromUnity, an example function we export which is called by one of the scripts.
 
-struct RegisteredTexture { void* handle; int width; int height; };
+struct RegisteredTexture { void* handle; void* uvHandle; int width; int height; bool isNV12; };
 static RegisteredTexture g_StreamTextures[INSTA360_STREAM_COUNT]{};
 static std::mutex g_TextureMutex;
 
@@ -32,7 +32,14 @@ void UNITY_INTERFACE_API SetStreamTextureFromUnity(int index, void* handle, int 
 {
     if (index < 0 || index >= INSTA360_STREAM_COUNT) return;
     std::lock_guard<std::mutex> lock(g_TextureMutex);
-    g_StreamTextures[index] = {handle, w, h};
+    g_StreamTextures[index] = handle && w > 0 && h > 0 ? RegisteredTexture{handle, nullptr, w, h, false} : RegisteredTexture{};
+}
+
+void UNITY_INTERFACE_API SetStreamNV12TexturesFromUnity(int index, void* yHandle, void* uvHandle, int w, int h)
+{
+    if (index < 0 || index >= INSTA360_STREAM_COUNT) return;
+    std::lock_guard<std::mutex> lock(g_TextureMutex);
+    g_StreamTextures[index] = yHandle && uvHandle && w > 0 && h > 0 ? RegisteredTexture{yHandle, uvHandle, w, h, true} : RegisteredTexture{};
 }
 
 void UNITY_INTERFACE_API SetTextureFromUnity(void* handle, int w, int h)
@@ -184,11 +191,11 @@ static void UpdateStreamTexture(int index)
         std::lock_guard<std::mutex> lock(g_TextureMutex);
         texture = g_StreamTextures[index];
     }
-    if (!texture.handle || texture.width <= 0 || texture.height <= 0) return;
+    if (!texture.handle || (texture.isNV12 && !texture.uvHandle) || texture.width <= 0 || texture.height <= 0) return;
     auto* queue = GetStreamFrameQueue(index);
     auto frame = queue ? queue->TryPopLatest() : nullptr;
     if (!frame) return;
-    if (texture.width != frame->width || texture.height != frame->height)
+    if (frame->format != (texture.isNV12 ? INSTA360_FMT_NV12 : INSTA360_FMT_RGBA) || texture.width != frame->width || texture.height != frame->height)
     {
         using Clock = std::chrono::steady_clock;
         static Clock::time_point nextWarning[INSTA360_STREAM_COUNT];
@@ -196,8 +203,21 @@ static void UpdateStreamTexture(int index)
         if (now >= nextWarning[index])
         {
             nextWarning[index] = now + std::chrono::seconds(2);
-            LogMessage(INSTA360_LOG_WARNING, "Stream %d needs a %dx%d texture", index, frame->width, frame->height);
+            LogMessage(INSTA360_LOG_WARNING, "Stream %d needs a %dx%d %s texture", index, frame->width, frame->height, frame->format == INSTA360_FMT_NV12 ? "NV12" : "RGBA");
         }
+        queue->Recycle(std::move(frame));
+        return;
+    }
+    if (texture.isNV12)
+    {
+        if (frame->uvWidth == frame->width / 2 + frame->width % 2 &&
+            frame->uvHeight == frame->height / 2 + frame->height % 2 &&
+            frame->yStride >= frame->width && frame->uvStride / 2 >= frame->uvWidth &&
+            frame->yData.size() / frame->height >= size_t(frame->yStride) &&
+            frame->uvData.size() / frame->uvHeight >= size_t(frame->uvStride) &&
+            s_CurrentAPI->UploadNV12TextureForStream(index, texture.handle, texture.uvHandle, texture.width, texture.height,
+                frame->yData.data(), frame->yStride, frame->uvData.data(), frame->uvStride))
+            NotifyFrameRendered(index);
         queue->Recycle(std::move(frame));
         return;
     }
