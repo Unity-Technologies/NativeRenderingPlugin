@@ -11,6 +11,8 @@ extern "C"
 #include <libswscale/swscale.h>
 }
 
+class CudaD3D12Transfer;
+
 class StreamDecoder
 {
 public:
@@ -83,6 +85,7 @@ private:
     Insta360PixelFormat outputFormat_ = INSTA360_FMT_RGBA;
     void* sharedD3D12Device_ = nullptr;
     bool usingSharedD3D12Device_ = false;
+    std::shared_ptr<CudaD3D12Transfer> cudaTransfer_;
     std::atomic<bool> renderCopyFailed_{false};
     std::atomic<bool> zeroCopyActive_{false};
     Insta360HwBackend backendOrder_[4]{};

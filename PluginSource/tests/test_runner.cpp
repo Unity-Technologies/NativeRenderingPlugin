@@ -17,8 +17,16 @@
 #include <functional>
 #include <future>
 #include <iostream>
+#include <optional>
 #include <thread>
 #include <vector>
+
+#ifdef INSTA360_CUDA_D3D12
+#include <cuda.h>
+extern "C" {
+#include <libavutil/hwcontext_cuda.h>
+}
+#endif
 
 namespace fs = std::filesystem;
 #include <d3d12sdklayers.h>
@@ -31,13 +39,14 @@ using Packet = std::vector<uint8_t>;
 using Clip = std::vector<Packet>;
 using Frame = std::shared_ptr<DecodedFrameBuffer>;
 
-Clip generateFixture(const fs::path& dir, int width, int height, bool hevc)
+Clip generateFixture(const fs::path& dir, int width, int height, bool hevc, bool swapColors = false)
 {
-    const auto name = "test_" + std::to_string(width) + (hevc ? ".h265" : ".h264");
+    const auto name = "test_" + std::to_string(width) + (swapColors ? "_swapped" : "") + (hevc ? ".h265" : ".h264");
     const auto path = dir / name;
     const auto halfSize = std::to_string(width) + "x" + std::to_string(height / 2);
-    const std::string topColor = (width == 1440) ? "lime" : "red";
-    const std::string botColor = (width == 1440) ? "red" : "blue";
+    std::string topColor = (width == 1440) ? "lime" : "red";
+    std::string botColor = (width == 1440) ? "red" : "blue";
+    if (swapColors) std::swap(topColor, botColor);
     const std::string graph = "color=c=" + topColor + ":s=" + halfSize + "[t];color=c=" +
         botColor + ":s=" + halfSize + "[b];[t][b]vstack";
     const int count = (width == 1440 || hevc) ? 10 : 15;
@@ -465,6 +474,30 @@ bool HasSeparateDecodeOutput(int width, int height, Insta360CodecType codec)
         support.DecodeTier >= D3D12_VIDEO_DECODE_TIER_2 &&
         (support.ConfigurationFlags & D3D12_VIDEO_DECODE_CONFIGURATION_FLAG_REFERENCE_ONLY_ALLOCATIONS_REQUIRED);
 }
+
+#ifdef INSTA360_CUDA_D3D12
+bool HasMatchingCudaDevice(const AVBufferRef* deviceRef)
+{
+    const auto driver = GetModuleHandleW(L"nvcuda.dll");
+    if (!driver || g_device->GetNodeCount() != 1) return false;
+    const auto push = reinterpret_cast<decltype(&cuCtxPushCurrent)>(GetProcAddress(driver, "cuCtxPushCurrent_v2"));
+    const auto pop = reinterpret_cast<decltype(&cuCtxPopCurrent)>(GetProcAddress(driver, "cuCtxPopCurrent_v2"));
+    const auto getDevice = reinterpret_cast<decltype(&cuCtxGetDevice)>(GetProcAddress(driver, "cuCtxGetDevice"));
+    const auto getLuid = reinterpret_cast<decltype(&cuDeviceGetLuid)>(GetProcAddress(driver, "cuDeviceGetLuid"));
+    const auto* cuda = static_cast<const AVCUDADeviceContext*>(
+        reinterpret_cast<const AVHWDeviceContext*>(deviceRef->data)->hwctx);
+    if (!push || !pop || !getDevice || !getLuid || push(cuda->cuda_ctx) != CUDA_SUCCESS) return false;
+    CUdevice gpu = 0;
+    LUID luid{};
+    UINT nodeMask = 0;
+    const bool found = getDevice(&gpu) == CUDA_SUCCESS &&
+        getLuid(reinterpret_cast<char*>(&luid), &nodeMask, gpu) == CUDA_SUCCESS;
+    CUcontext context = nullptr;
+    const bool popped = pop(&context) == CUDA_SUCCESS;
+    const auto adapter = g_device->GetAdapterLuid();
+    return found && popped && nodeMask == 1 && luid.LowPart == adapter.LowPart && luid.HighPart == adapter.HighPart;
+}
+#endif
 
 IUnityGraphics g_graphics{};
 IUnityGraphicsD3D12v7 g_d3d12{};
@@ -1022,19 +1055,46 @@ void pluginEndToEndD3D12Test(const fs::path& dllPath, const fs::path& dir, const
     }
     std::cout << "[TIMING] 1440 end-to-end D3D12: RGBA " << timing[0] << " ms | NV12 CPU " << timing[1]
               << " ms | NV12 with zero-copy requested " << timing[2] << " ms" << std::endl;
-    for (int enabled : {0, 1})
+    wchar_t requireCudaValue[2]{};
+    const bool requireCudaInterop = GetEnvironmentVariableW(L"INSTA360_TEST_REQUIRE_CUDA_D3D12",
+        requireCudaValue, 2) == 1 && requireCudaValue[0] == L'1';
+    const bool matchingCudaAdapter = [requireCudaInterop] {
+#ifndef INSTA360_CUDA_D3D12
+        if (!requireCudaInterop) return false;
+#endif
+        AVBufferRef* cuda = nullptr;
+        bool supported = av_hwdevice_ctx_create(&cuda, AV_HWDEVICE_TYPE_CUDA, nullptr, nullptr, 0) == 0;
+#ifdef INSTA360_CUDA_D3D12
+        supported = supported && MockUnityD3D12::HasMatchingCudaDevice(cuda);
+#endif
+        av_buffer_unref(&cuda);
+        CHECK(!requireCudaInterop || supported);
+        return supported;
+    }();
+    int cudaRuns = 0;
+    Clip swapped1440;
+    for (int mode : {0, 2, 1})
     for (int w : {1280, 1440, 1920})
     {
+        const int enabled = mode != 0;
+        const bool forceCuda = mode == 2;
+        if (forceCuda && (!matchingCudaAdapter || w != 1440)) continue;
         if (!enabled && w == 1920) continue;
         if (enabled && w == 1280)
             MockUnityD3D12::ClearDebugMessages(); // Ignore FFmpeg's internal COPY-queue messages from CPU transfer tests
         const int h = w == 1920 ? 1080 : w;
         const auto codec = w == 1920 ? INSTA360_CODEC_H265 : INSTA360_CODEC_H264;
-        const bool expectZeroCopy = enabled && MockUnityD3D12::HasSeparateDecodeOutput(w, h, codec);
+        const bool separateOutput = enabled && MockUnityD3D12::HasSeparateDecodeOutput(w, h, codec);
+        if (forceCuda && !separateOutput) continue; // AUTO already covers CUDA on this adapter.
+        const bool expectD3D12VA = separateOutput && !forceCuda;
+        const bool canTryCuda = enabled && matchingCudaAdapter && !expectD3D12VA;
+        const bool mustUseCuda = canTryCuda && requireCudaInterop;
         if (enabled)
-            std::cout << "[INFO] " << w << "x" << h << (expectZeroCopy ? " requires zero-copy" : " requires CPU staging") << std::endl;
+            std::cout << "[INFO] " << w << "x" << h << (expectD3D12VA ? " requires D3D12VA zero-copy" :
+                !canTryCuda ? " requires CPU staging" : mustUseCuda ? " requires CUDA zero-copy" :
+                " attempts CUDA zero-copy with fallback") << std::endl;
         CHECK(pSetZeroCopyEnabled(enabled) == 0 && pGetZeroCopyEnabled() == enabled);
-        CHECK(pStartTestStream(codec, INSTA360_HW_AUTO) == 0);
+        CHECK(pStartTestStream(codec, forceCuda ? INSTA360_HW_CUDA : INSTA360_HW_AUTO) == 0);
         CHECK(pSetZeroCopyEnabled(0) == -1);
         CHECK(pSetStreamOutputFormat(INSTA360_FMT_RGBA) == -1);
         auto pushAndRender = [&](bool waitForUpload = false) {
@@ -1085,19 +1145,7 @@ void pluginEndToEndD3D12Test(const fs::path& dllPath, const fs::path& dir, const
                 CHECK(pGetStreamStats(s, &st) == 0 && st.framesRendered == 0);
             }
         }
-        for (int s = 0; s < 2; ++s)
-        {
-            yTex[s] = MockUnityD3D12::CreateGpuTextureWithFormat(w, h, DXGI_FORMAT_R8_UNORM);
-            uvTex[s] = MockUnityD3D12::CreateGpuTextureWithFormat(w/2, h/2, DXGI_FORMAT_R8G8_UNORM);
-            pSetStreamNV12TexturesFromUnity(s, yTex[s].Get(), uvTex[s].Get(), w, h);
-        }
-        pushAndRender(true);
-        for (int s = 0; s < 2; ++s)
-        {
-            Insta360StreamStats st{};
-            CHECK(pGetStreamStats(s, &st) == 0 && st.framesRendered >= 1);
-            CHECK(pIsZeroCopyActive(s) == (expectZeroCopy ? 1 : 0));
-            if (expectZeroCopy) CHECK(pGetActiveDecoderBackend(s) == INSTA360_HW_D3D12VA);
+        auto verifyPixels = [&](int s) {
             int cs = -1, full = -1;
             CHECK(pGetStreamColorInfo(s, &cs, &full) == 0 && cs == INSTA360_CS_BT709 && full == 0);
             UINT yp = 0, uvp = 0;
@@ -1105,25 +1153,105 @@ void pluginEndToEndD3D12Test(const fs::path& dllPath, const fs::path& dir, const
             auto uv = MockUnityD3D12::ReadbackTextureWithFormat(uvTex[s].Get(), w/2, h/2, 2, uvp);
             CHECK(yp == UINT((w + 255) & ~255) && uvp == yp);
             verifyUnflippedNv12(y.data(), yp, uv.data(), uvp, w, h, cs, full);
-        }
-        if (expectZeroCopy && w == 1440)
+        };
+        int zeroCopy[2]{};
+        int backends[2]{};
+        for (int submission = 0; submission < (canTryCuda ? 3 : 1); ++submission)
         {
+            for (int s = 0; s < 2; ++s)
+            {
+                yTex[s] = MockUnityD3D12::CreateGpuTextureWithFormat(w, h, DXGI_FORMAT_R8_UNORM);
+                uvTex[s] = MockUnityD3D12::CreateGpuTextureWithFormat(w/2, h/2, DXGI_FORMAT_R8G8_UNORM);
+                pSetStreamNV12TexturesFromUnity(s, yTex[s].Get(), uvTex[s].Get(), w, h);
+            }
+            std::optional<MockUnityD3D12::QueueGate> gate;
+            if (canTryCuda && w == 1440 && submission == 0)
+                gate.emplace();
+            const UINT64 before = MockUnityD3D12::g_fenceValue;
+            pushAndRender(true);
+            for (int s = 0; s < 2; ++s)
+            {
+                Insta360StreamStats st{};
+                CHECK(pGetStreamStats(s, &st) == 0 && st.framesRendered >= uint64_t(submission + 1));
+                zeroCopy[s] = pIsZeroCopyActive(s);
+                backends[s] = pGetActiveDecoderBackend(s);
+                if (expectD3D12VA)
+                    CHECK(zeroCopy[s] == 1 && backends[s] == INSTA360_HW_D3D12VA);
+                else if (mustUseCuda)
+                    CHECK(zeroCopy[s] == 1 && backends[s] == INSTA360_HW_CUDA);
+                else if (zeroCopy[s] == 1)
+                    CHECK(canTryCuda && (backends[s] == INSTA360_HW_CUDA ||
+                        (forceCuda && backends[s] == INSTA360_HW_D3D12VA)));
+                else
+                    CHECK(zeroCopy[s] == 0);
+            }
+            const int pressuredStream = zeroCopy[0] && backends[0] == INSTA360_HW_CUDA ? 0 : 1;
+            const bool checkCudaFence = gate && zeroCopy[pressuredStream] && backends[pressuredStream] == INSTA360_HW_CUDA;
+            if (checkCudaFence)
+            {
+                const UINT64 submitted = MockUnityD3D12::g_fenceValue;
+                CHECK(submitted > before && MockUnityD3D12::g_fence->GetCompletedValue() < submitted);
+                auto waitDecoded = [&](uint64_t count) {
+                    Insta360StreamStats st{};
+                    for (int attempt = 0; attempt < 500; ++attempt)
+                    {
+                        CHECK(pGetStreamStats(pressuredStream, &st) == 0);
+                        if (st.framesDecoded == count) break;
+                        Sleep(10);
+                    }
+                    CHECK(st.framesDecoded == count);
+                    return st;
+                };
+                const auto first = waitDecoded(clip1440.size());
+                if (swapped1440.empty()) swapped1440 = generateFixture(dir, w, h, false, true);
+                for (const auto& packet : swapped1440)
+                {
+                    CHECK(pPushTestVideoPacket(pressuredStream, packet.data(), static_cast<int>(packet.size()), ts) == 0);
+                    ts += 40;
+                }
+                const auto newer = waitDecoded(first.framesDecoded + swapped1440.size());
+                CHECK(newer.queuedFrames > 0 && newer.framesRendered == first.framesRendered);
+                CHECK(MockUnityD3D12::g_fence->GetCompletedValue() < submitted);
+            }
+            if (gate) CHECK(SUCCEEDED(gate->fence->Signal(1)));
+            for (int s = 0; s < 2; ++s)
+                verifyPixels(s);
+            if (checkCudaFence)
+            {
+                // Consume the swapped fixture before the next submission checks the original colors.
+                renderEvent(1);
+                Insta360StreamStats st{};
+                CHECK(pGetStreamStats(pressuredStream, &st) == 0 && st.queuedFrames == 0);
+                MockUnityD3D12::WaitGpuIdle();
+                std::cout << "[PASS] CUDA in-flight NV12 pixels survived " << swapped1440.size()
+                          << " newer decoded frames" << std::endl;
+            }
+        }
+        if ((zeroCopy[0] && backends[0] == INSTA360_HW_CUDA) || (zeroCopy[1] && backends[1] == INSTA360_HW_CUDA))
+            ++cudaRuns;
+        if ((zeroCopy[0] || zeroCopy[1]) && w == 1440)
+        {
+            const int s = zeroCopy[0] ? 0 : 1;
             auto badY = MockUnityD3D12::CreateGpuTextureWithFormat(w, h, DXGI_FORMAT_R8_UINT);
-            pSetStreamNV12TexturesFromUnity(0, badY.Get(), uvTex[0].Get(), w, h);
+            pSetStreamNV12TexturesFromUnity(s, badY.Get(), uvTex[s].Get(), w, h);
             pushAndRender();
-            CHECK(pIsZeroCopyActive(0) == 0 && pIsZeroCopyActive(1) == 1);
+            CHECK(pIsZeroCopyActive(s) == 0 && pIsZeroCopyActive(1 - s) == zeroCopy[1 - s]);
             MockUnityD3D12::WaitGpuIdle();
             Insta360StreamStats before{}, after{};
-            CHECK(pGetStreamStats(0, &before) == 0);
-            pSetStreamNV12TexturesFromUnity(0, yTex[0].Get(), uvTex[0].Get(), w, h);
+            CHECK(pGetStreamStats(s, &before) == 0);
+            yTex[s] = MockUnityD3D12::CreateGpuTextureWithFormat(w, h, DXGI_FORMAT_R8_UNORM);
+            uvTex[s] = MockUnityD3D12::CreateGpuTextureWithFormat(w/2, h/2, DXGI_FORMAT_R8G8_UNORM);
+            pSetStreamNV12TexturesFromUnity(s, yTex[s].Get(), uvTex[s].Get(), w, h);
             for (int attempt = 0; attempt < 3; ++attempt)
             {
                 pushAndRender();
-                CHECK(pGetStreamStats(0, &after) == 0);
+                CHECK(pGetStreamStats(s, &after) == 0);
                 if (after.framesRendered > before.framesRendered) break;
             }
             CHECK(after.framesRendered > before.framesRendered);
-            CHECK(pIsZeroCopyActive(0) == 0 && pIsZeroCopyActive(1) == 1);
+            CHECK(pIsZeroCopyActive(s) == 0 && pIsZeroCopyActive(1 - s) == zeroCopy[1 - s]);
+            CHECK(pGetActiveDecoderBackend(s) == backends[s]);
+            verifyPixels(s);
             MockUnityD3D12::WaitGpuIdle();
         }
         if (enabled)
@@ -1170,6 +1298,7 @@ void pluginEndToEndD3D12Test(const fs::path& dllPath, const fs::path& dir, const
     }
     MockUnityD3D12::WaitGpuIdle();
     MockUnityD3D12::CheckZeroDebugErrors();
+    CHECK(!requireCudaInterop || cudaRuns > 0);
     CHECK(pGetStreamState() == INSTA360_STATE_IDLE);
     CHECK(missedRetries == 0);
 }

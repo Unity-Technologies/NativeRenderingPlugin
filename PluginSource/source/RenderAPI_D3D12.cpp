@@ -329,7 +329,7 @@ public:
 
     // These demonstrate how to submit work via ExecuteCommandList
     bool UploadNV12TextureForStream(int index, void* yHandle, void* uvHandle, int width, int height, const uint8_t* yData, int yStride, const uint8_t* uvData, int uvStride) override;
-    CopyResult CopyD3D12NV12TextureForStream(int index, void* srcNv12Texture, int srcArraySlice, void* srcSyncFence,
+    CopyResult CopyD3D12NV12TextureForStream(int index, void* srcTexture, void* srcUVTexture, int srcArraySlice, void* srcSyncFence,
         uint64_t srcSyncFenceValue, std::shared_ptr<void> frameOwner, void* dstYTexture, void* dstUVTexture,
         int width, int height) override;
     bool IsStreamUploadPending(int index) override;
@@ -1489,11 +1489,11 @@ void RenderAPI_D3D12::retire_uploads()
     }
 }
 
-RenderAPI::CopyResult RenderAPI_D3D12::CopyD3D12NV12TextureForStream(int index, void* srcNv12Texture, int srcArraySlice,
+RenderAPI::CopyResult RenderAPI_D3D12::CopyD3D12NV12TextureForStream(int index, void* srcTexture, void* srcUVTexture, int srcArraySlice,
     void* srcSyncFence, uint64_t srcSyncFenceValue, std::shared_ptr<void> frameOwner,
     void* dstYTexture, void* dstUVTexture, int width, int height)
 {
-    if (index < 0 || index >= 2 || !srcNv12Texture || !srcSyncFence || !frameOwner ||
+    if (index < 0 || index >= 2 || !srcTexture || !srcSyncFence || !frameOwner ||
         !dstYTexture || !dstUVTexture || width <= 0 || height <= 0 || srcArraySlice < 0)
         return CopyResult::Failed;
 
@@ -1504,22 +1504,25 @@ RenderAPI::CopyResult RenderAPI_D3D12::CopyD3D12NV12TextureForStream(int index, 
     if (slot.isMapped) return CopyResult::Pending;
 
     auto* device = s_d3d12->GetDevice();
-    auto* srcRes = static_cast<ID3D12Resource*>(srcNv12Texture);
+    const bool separatePlanes = srcUVTexture != nullptr;
+    auto* srcY = static_cast<ID3D12Resource*>(srcTexture);
+    auto* srcUV = separatePlanes ? static_cast<ID3D12Resource*>(srcUVTexture) : srcY;
     auto* dstY = static_cast<ID3D12Resource*>(dstYTexture);
     auto* dstUV = static_cast<ID3D12Resource*>(dstUVTexture);
-    for (auto* resource : {srcRes, dstY, dstUV})
+    for (auto* resource : {srcY, srcUV, dstY, dstUV})
     {
         Microsoft::WRL::ComPtr<ID3D12Device> owner;
         if (FAILED(resource->GetDevice(IID_PPV_ARGS(&owner))) || owner.Get() != device)
             return CopyResult::Failed;
     }
 
-    const auto srcDesc = srcRes->GetDesc();
+    const auto srcDesc = srcY->GetDesc();
     const auto yDesc = dstY->GetDesc();
     const auto uvDesc = dstUV->GetDesc();
     const UINT uvW = UINT(width / 2 + width % 2);
     const UINT uvH = UINT(height / 2 + height % 2);
-    if (srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || srcDesc.Format != DXGI_FORMAT_NV12 ||
+    if (srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+        srcDesc.Format != (separatePlanes ? DXGI_FORMAT_R8_UNORM : DXGI_FORMAT_NV12) ||
         srcDesc.SampleDesc.Count != 1 || srcDesc.Width < UINT64(width) || srcDesc.Height < UINT(height) ||
         UINT(srcArraySlice) >= srcDesc.DepthOrArraySize ||
         yDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || yDesc.SampleDesc.Count != 1 ||
@@ -1529,6 +1532,14 @@ RenderAPI::CopyResult RenderAPI_D3D12::CopyD3D12NV12TextureForStream(int index, 
         uvDesc.Width != UINT64(uvW) || uvDesc.Height != uvH ||
         typeless_fmt_to_typed(uvDesc.Format) != DXGI_FORMAT_R8G8_UNORM)
         return CopyResult::Failed;
+    if (separatePlanes)
+    {
+        const auto srcUvDesc = srcUV->GetDesc();
+        if (srcUvDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+            srcUvDesc.Format != DXGI_FORMAT_R8G8_UNORM || srcUvDesc.SampleDesc.Count != 1 ||
+            srcUvDesc.Width < uvW || srcUvDesc.Height < uvH)
+            return CopyResult::Failed;
+    }
 
     if (!prepare_upload_locked(slot))
         return m_uploadFence && m_uploadFence->GetCompletedValue() != UINT64_MAX ? CopyResult::Pending : CopyResult::Failed;
@@ -1537,7 +1548,8 @@ RenderAPI::CopyResult RenderAPI_D3D12::CopyD3D12NV12TextureForStream(int index, 
     if (decoded < srcSyncFenceValue) return CopyResult::Pending;
 
     const UINT ySrcSub = D3D12CalcSubresource(0, UINT(srcArraySlice), 0, srcDesc.MipLevels, srcDesc.DepthOrArraySize);
-    const UINT uvSrcSub = D3D12CalcSubresource(0, UINT(srcArraySlice), 1, srcDesc.MipLevels, srcDesc.DepthOrArraySize);
+    const UINT uvSrcSub = separatePlanes ? 0 :
+        D3D12CalcSubresource(0, UINT(srcArraySlice), 1, srcDesc.MipLevels, srcDesc.DepthOrArraySize);
     if (!slot.cmdList)
     {
         if (FAILED(device->CreateCommandList(
@@ -1557,14 +1569,14 @@ RenderAPI::CopyResult RenderAPI_D3D12::CopyD3D12NV12TextureForStream(int index, 
 
     constexpr auto common = D3D12_RESOURCE_STATE_COMMON;
     D3D12_RESOURCE_BARRIER barriers[] = {
-        CD3DX12_RESOURCE_BARRIER::Transition(srcRes, common, D3D12_RESOURCE_STATE_COPY_SOURCE, ySrcSub),
-        CD3DX12_RESOURCE_BARRIER::Transition(srcRes, common, D3D12_RESOURCE_STATE_COPY_SOURCE, uvSrcSub),
+        CD3DX12_RESOURCE_BARRIER::Transition(srcY, common, D3D12_RESOURCE_STATE_COPY_SOURCE, ySrcSub),
+        CD3DX12_RESOURCE_BARRIER::Transition(srcUV, common, D3D12_RESOURCE_STATE_COPY_SOURCE, uvSrcSub),
         CD3DX12_RESOURCE_BARRIER::Transition(dstY, common, D3D12_RESOURCE_STATE_COPY_DEST, 0),
         CD3DX12_RESOURCE_BARRIER::Transition(dstUV, common, D3D12_RESOURCE_STATE_COPY_DEST, 0)
     };
     slot.cmdList->ResourceBarrier(4, barriers);
 
-    const CD3DX12_TEXTURE_COPY_LOCATION ySrc(srcRes, ySrcSub), uvSrc(srcRes, uvSrcSub);
+    const CD3DX12_TEXTURE_COPY_LOCATION ySrc(srcY, ySrcSub), uvSrc(srcUV, uvSrcSub);
     const CD3DX12_TEXTURE_COPY_LOCATION yDest(dstY, 0u), uvDest(dstUV, 0u);
     const D3D12_BOX yBox{0, 0, 0, UINT(width), UINT(height), 1};
     const D3D12_BOX uvBox{0, 0, 0, uvW, uvH, 1};

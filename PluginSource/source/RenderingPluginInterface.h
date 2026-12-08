@@ -79,7 +79,7 @@ struct Insta360StreamStats
 typedef void (UNITY_INTERFACE_API *Insta360LogCallback)(int level, const char* message);
 
 // Internal decoded frame buffer supporting:
-// 1. Zero-copy D3D12VA GPU NV12 frames (isGpuFrame == true; holds AVFrame ref until GPU copy completes)
+// 1. GPU NV12 frames (isGpuFrame == true; holds the source until the Unity copy completes)
 // 2. CPU-staged NV12 frames (yData R8 + uvData R8G8, unflipped; flipped & converted in GPU shader)
 // 3. Legacy RGBA frames (rgbaData, vertically flipped for Unity Texture2D)
 struct DecodedFrameBuffer
@@ -100,13 +100,14 @@ struct DecodedFrameBuffer
     int64_t timestampMs = 0;
     uint64_t frameIndex = 0;
 
-    // Zero-copy D3D12VA GPU surface fields (valid only when isGpuFrame == true)
+    // GPU source is a D3D12VA NV12 texture or a CUDA-written pair of R8/R8G8 textures.
     bool isGpuFrame = false;
-    void* gpuTexture = nullptr;           // ID3D12Resource* (DXGI_FORMAT_NV12)
+    void* gpuTexture = nullptr;           // ID3D12Resource* (NV12 or Y)
+    void* gpuUvTexture = nullptr;         // ID3D12Resource* (UV for separate planes)
     int gpuSubresourceIndex = 0;          // Array slice index in AVD3D12VAFrame
-    void* gpuSyncFence = nullptr;         // ID3D12Fence* signaled by video decode queue
+    void* gpuSyncFence = nullptr;         // ID3D12Fence* signaled by source producer
     uint64_t gpuSyncFenceValue = 0;
-    std::shared_ptr<void> gpuFrameOwner;  // Owning handle keeping AVFrame surface alive
+    std::shared_ptr<void> gpuFrameOwner;
 };
 
 // Internal bridge functions between Insta360.cpp (camera/decoder) and RenderingPlugin.cpp / RenderAPI_D3D12.cpp

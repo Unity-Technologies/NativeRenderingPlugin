@@ -46,7 +46,10 @@
       <AdditionalIncludeDirectories>$(VULKAN_SDK)\Include</AdditionalIncludeDirectories>
     </ClCompile>
     <ClCompile Include="..\..\source\RenderingPlugin.cpp" />
-    <ClCompile Include="..\..\source\StreamDecoder.cpp" />
+    <ClCompile Include="..\..\source\StreamDecoder.cpp">
+      <AdditionalIncludeDirectories Condition="'$(Platform)' == 'x64' and '$(CUDA_INCLUDE_DIR)' != ''">$(CUDA_INCLUDE_DIR);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions Condition="'$(Platform)' == 'x64' and '$(CUDA_INCLUDE_DIR)' != ''">INSTA360_CUDA_D3D12;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <None Include="..\..\source\RenderingPlugin.def" />

@@ -25,6 +25,12 @@ target_include_directories(Insta360DecoderTests PRIVATE
     "${FFMPEG_DIR}/include"
 )
 
+set(CUDA_INCLUDE_DIR "$ENV{CUDA_INCLUDE_DIR}" CACHE PATH "Optional CUDA Driver API headers")
+if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND CUDA_INCLUDE_DIR)
+    target_include_directories(Insta360DecoderTests PRIVATE "${CUDA_INCLUDE_DIR}")
+    target_compile_definitions(Insta360DecoderTests PRIVATE INSTA360_CUDA_D3D12)
+endif()
+
 target_link_directories(Insta360DecoderTests PRIVATE
     "${FFMPEG_DIR}/lib"
 )

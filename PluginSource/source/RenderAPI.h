@@ -57,12 +57,12 @@ public:
 		return false;
 	}
 
-	// Zero-copy GPU-to-GPU NV12 copy from an AVD3D12VAFrame DXGI_FORMAT_NV12 texture on the shared D3D12 device
-	// directly into Unity's Y (R8_UNORM) and UV (R8G8_UNORM) textures with zero CPU transfer.
+	// Copy GPU-resident NV12 from a planar texture or two separate plane textures into Unity textures.
 	enum class CopyResult { Submitted, Pending, Failed };
 	virtual CopyResult CopyD3D12NV12TextureForStream(
 		int /*streamIndex*/,
-		void* /*srcNv12Texture*/,
+		void* /*srcTexture*/,
+		void* /*srcUVTexture*/,
 		int /*srcArraySlice*/,
 		void* /*srcSyncFence*/,
 		uint64_t /*srcSyncFenceValue*/,

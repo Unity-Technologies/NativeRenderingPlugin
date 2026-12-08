@@ -232,7 +232,7 @@ static void UpdateStreamTexture(int index)
             if (!IsStreamRenderCopyDisabled(index))
             {
                 const auto result = s_CurrentAPI->CopyD3D12NV12TextureForStream(
-                    index, frame->gpuTexture, frame->gpuSubresourceIndex, frame->gpuSyncFence,
+                    index, frame->gpuTexture, frame->gpuUvTexture, frame->gpuSubresourceIndex, frame->gpuSyncFence,
                     frame->gpuSyncFenceValue, frame->gpuFrameOwner,
                     texture.handle, texture.uvHandle, texture.width, texture.height);
                 if (result == RenderAPI::CopyResult::Submitted)

@@ -14,12 +14,20 @@
 #include <d3d12video.h>
 #endif
 
+#ifdef INSTA360_CUDA_D3D12
+#include <cuda.h>
+#include <wrl/client.h>
+#endif
+
 extern "C"
 {
 #include <libavutil/hwcontext.h>
 #include <libavutil/pixdesc.h>
 #ifdef _WIN32
 #include <libavutil/hwcontext_d3d12va.h>
+#endif
+#ifdef INSTA360_CUDA_D3D12
+#include <libavutil/hwcontext_cuda.h>
 #endif
 }
 
@@ -177,6 +185,254 @@ bool ContainsParameterSetNal(const uint8_t* data, size_t size, bool isHevc)
     return false;
 }
 }
+
+#ifdef INSTA360_CUDA_D3D12
+namespace
+{
+using Microsoft::WRL::ComPtr;
+
+#define CUDA_INTEROP_FUNCTIONS(X) \
+    X(cuCtxPushCurrent, "cuCtxPushCurrent_v2") \
+    X(cuCtxPopCurrent, "cuCtxPopCurrent_v2") \
+    X(cuCtxGetDevice, "cuCtxGetDevice") \
+    X(cuDeviceGetLuid, "cuDeviceGetLuid") \
+    X(cuImportExternalMemory, "cuImportExternalMemory") \
+    X(cuExternalMemoryGetMappedMipmappedArray, "cuExternalMemoryGetMappedMipmappedArray") \
+    X(cuMipmappedArrayGetLevel, "cuMipmappedArrayGetLevel") \
+    X(cuMipmappedArrayDestroy, "cuMipmappedArrayDestroy") \
+    X(cuDestroyExternalMemory, "cuDestroyExternalMemory") \
+    X(cuImportExternalSemaphore, "cuImportExternalSemaphore") \
+    X(cuSignalExternalSemaphoresAsync, "cuSignalExternalSemaphoresAsync") \
+    X(cuDestroyExternalSemaphore, "cuDestroyExternalSemaphore") \
+    X(cuMemcpy2DAsync, "cuMemcpy2DAsync_v2") \
+    X(cuStreamSynchronize, "cuStreamSynchronize")
+
+struct CudaDevice
+{
+    HMODULE driver = nullptr;
+    AVBufferRef* device = nullptr;
+    AVCUDADeviceContext* hw = nullptr;
+    UINT nodeMask = 0;
+#define CUDA_DECLARE(fn, symbol) decltype(&::fn) fn = nullptr;
+    CUDA_INTEROP_FUNCTIONS(CUDA_DECLARE)
+#undef CUDA_DECLARE
+
+    ~CudaDevice()
+    {
+        av_buffer_unref(&device);
+        if (driver) FreeLibrary(driver);
+    }
+
+    bool Load(AVBufferRef* deviceRef)
+    {
+        driver = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!driver) return false;
+#define CUDA_LOAD(fn, symbol) \
+        fn = reinterpret_cast<decltype(fn)>(GetProcAddress(driver, symbol)); \
+        if (!fn) return false;
+        CUDA_INTEROP_FUNCTIONS(CUDA_LOAD)
+#undef CUDA_LOAD
+        device = av_buffer_ref(deviceRef);
+        if (!device) return false;
+        hw = static_cast<AVCUDADeviceContext*>(reinterpret_cast<AVHWDeviceContext*>(device->data)->hwctx);
+        return true;
+    }
+};
+#undef CUDA_INTEROP_FUNCTIONS
+
+struct ScopedCudaContext
+{
+    CudaDevice& device;
+    const bool current = device.cuCtxPushCurrent(device.hw->cuda_ctx) == CUDA_SUCCESS;
+    ~ScopedCudaContext()
+    {
+        if (current)
+        {
+            CUcontext context = nullptr;
+            device.cuCtxPopCurrent(&context);
+        }
+    }
+};
+
+struct CudaPlane
+{
+    CUexternalMemory memory = nullptr;
+    CUmipmappedArray mip = nullptr;
+    CUarray array = nullptr;
+
+    bool Create(CudaDevice& cuda, ID3D12Device* device, UINT width, UINT height, bool chroma,
+        ComPtr<ID3D12Resource>& texture)
+    {
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        heap.CreationNodeMask = heap.VisibleNodeMask = cuda.nodeMask;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = width;
+        desc.Height = height;
+        desc.MipLevels = desc.DepthOrArraySize = desc.SampleDesc.Count = 1;
+        desc.Format = chroma ? DXGI_FORMAT_R8G8_UNORM : DXGI_FORMAT_R8_UNORM;
+        const auto size = device->GetResourceAllocationInfo(cuda.nodeMask, 1, &desc).SizeInBytes;
+        if (size == UINT64_MAX || FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_SHARED,
+                &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&texture))))
+            return false;
+
+        HANDLE handle = nullptr;
+        if (FAILED(device->CreateSharedHandle(texture.Get(), nullptr, GENERIC_ALL, nullptr, &handle)))
+            return false;
+        CUDA_EXTERNAL_MEMORY_HANDLE_DESC external{};
+        external.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE;
+        external.flags = CUDA_EXTERNAL_MEMORY_DEDICATED;
+        external.size = size;
+        external.handle.win32.handle = handle;
+        const auto result = cuda.cuImportExternalMemory(&memory, &external);
+        CloseHandle(handle);
+        if (result != CUDA_SUCCESS) return false;
+
+        CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC mapping{};
+        mapping.arrayDesc.Width = width;
+        mapping.arrayDesc.Height = height;
+        mapping.arrayDesc.Format = CU_AD_FORMAT_UNSIGNED_INT8;
+        mapping.arrayDesc.NumChannels = chroma ? 2 : 1;
+        mapping.numLevels = 1;
+        return cuda.cuExternalMemoryGetMappedMipmappedArray(&mip, memory, &mapping) == CUDA_SUCCESS &&
+            cuda.cuMipmappedArrayGetLevel(&array, mip, 0) == CUDA_SUCCESS;
+    }
+};
+
+struct CudaSurface
+{
+    struct SharedTextures
+    {
+        // Unity retirement keeps D3D12 objects alive after the decoder tears down CUDA mappings.
+        ComPtr<ID3D12Resource> y, uv;
+        ComPtr<ID3D12Fence> fence;
+    };
+
+    explicit CudaSurface(CudaDevice& device) : cuda(device) {}
+
+    CudaDevice& cuda;
+    CudaPlane planes[2];
+    std::shared_ptr<SharedTextures> textures = std::make_shared<SharedTextures>();
+    CUexternalSemaphore semaphore = nullptr;
+    uint64_t fenceValue = 0;
+    int width = 0;
+    int height = 0;
+
+    ~CudaSurface()
+    {
+        const ScopedCudaContext context{cuda};
+        if (!context.current) return;
+        for (auto& plane : planes)
+        {
+            if (plane.mip) cuda.cuMipmappedArrayDestroy(plane.mip);
+            if (plane.memory) cuda.cuDestroyExternalMemory(plane.memory);
+        }
+        if (semaphore) cuda.cuDestroyExternalSemaphore(semaphore);
+    }
+
+    bool Create(ID3D12Device* device, int w, int h)
+    {
+        width = w;
+        height = h;
+        if (!planes[0].Create(cuda, device, w, h, false, textures->y) ||
+            !planes[1].Create(cuda, device, w / 2 + w % 2, h / 2 + h % 2, true, textures->uv) ||
+            FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&textures->fence))))
+            return false;
+        HANDLE handle = nullptr;
+        if (FAILED(device->CreateSharedHandle(textures->fence.Get(), nullptr, GENERIC_ALL, nullptr, &handle)))
+            return false;
+        CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC external{};
+        external.type = CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE;
+        external.handle.win32.handle = handle;
+        const auto result = cuda.cuImportExternalSemaphore(&semaphore, &external);
+        CloseHandle(handle);
+        return result == CUDA_SUCCESS;
+    }
+
+    bool Copy(const AVFrame& frame)
+    {
+        CUresult result = CUDA_SUCCESS;
+        for (int i = 0; i < 2 && result == CUDA_SUCCESS; ++i)
+        {
+            CUDA_MEMCPY2D copy{};
+            copy.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+            copy.srcDevice = reinterpret_cast<CUdeviceptr>(frame.data[i]);
+            copy.srcPitch = frame.linesize[i];
+            copy.dstMemoryType = CU_MEMORYTYPE_ARRAY;
+            copy.dstArray = planes[i].array;
+            copy.WidthInBytes = i ? size_t(width / 2 + width % 2) * 2 : width;
+            copy.Height = i ? height / 2 + height % 2 : height;
+            result = cuda.cuMemcpy2DAsync(&copy, cuda.hw->stream);
+        }
+        if (result == CUDA_SUCCESS)
+        {
+            CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS signal{};
+            signal.params.fence.value = ++fenceValue;
+            result = cuda.cuSignalExternalSemaphoresAsync(&semaphore, &signal, 1, cuda.hw->stream);
+        }
+        // Drain on the decoder worker even after a partial enqueue, before FFmpeg can reuse its frame.
+        const auto synchronized = cuda.cuStreamSynchronize(cuda.hw->stream);
+        return result == CUDA_SUCCESS && synchronized == CUDA_SUCCESS;
+    }
+};
+}
+
+class CudaD3D12Transfer
+{
+public:
+    bool Initialize(ID3D12Device* device, AVBufferRef* deviceRef)
+    {
+        if (!cuda_.Load(deviceRef)) return false;
+        const ScopedCudaContext context{cuda_};
+        CUdevice gpu = 0;
+        LUID luid{};
+        const auto d3dLuid = device->GetAdapterLuid();
+        return context.current && cuda_.cuCtxGetDevice(&gpu) == CUDA_SUCCESS &&
+            cuda_.cuDeviceGetLuid(reinterpret_cast<char*>(&luid), &cuda_.nodeMask, gpu) == CUDA_SUCCESS &&
+            cuda_.nodeMask == 1 && device->GetNodeCount() == 1 &&
+            luid.LowPart == d3dLuid.LowPart && luid.HighPart == d3dLuid.HighPart;
+    }
+
+    bool Copy(ID3D12Device* device, const AVFrame& frame, DecodedFrameBuffer& output)
+    {
+        const ScopedCudaContext context{cuda_};
+        if (!context.current || FAILED(device->GetDeviceRemovedReason())) return false;
+        // A ready or submitted frame holds a second reference until it is dropped or its Unity fence retires.
+        std::unique_ptr<CudaSurface>* available = nullptr;
+        for (auto& slot : slots_)
+        {
+            if (slot && slot->textures.use_count() != 1) continue;
+            if (!available) available = &slot;
+            if (slot && slot->width == frame.width && slot->height == frame.height)
+            {
+                available = &slot;
+                break;
+            }
+        }
+        if (!available) return true;
+        auto& slot = *available;
+        if (!slot || slot->width != frame.width || slot->height != frame.height)
+        {
+            slot.reset();
+            auto surface = std::make_unique<CudaSurface>(cuda_);
+            if (!surface->Create(device, frame.width, frame.height)) return false;
+            slot = std::move(surface);
+        }
+        if (!slot->Copy(frame)) return false;
+        output.gpuTexture = slot->textures->y.Get();
+        output.gpuUvTexture = slot->textures->uv.Get();
+        output.gpuSyncFence = slot->textures->fence.Get();
+        output.gpuSyncFenceValue = slot->fenceValue;
+        output.gpuFrameOwner = slot->textures;
+        return true;
+    }
+
+private:
+    CudaDevice cuda_;
+    std::unique_ptr<CudaSurface> slots_[4]; // Two queued, one submitted or rendering, and one producer.
+};
+#endif
 
 StreamDecoder::~StreamDecoder()
 {
@@ -580,6 +836,55 @@ bool StreamDecoder::PublishFrame()
     const auto timestampMs = timestamp == AV_NOPTS_VALUE ? 0 : timestamp;
     const auto frameIndex = frames_.GetProducedCount() - producedAtStart_ + 1;
 #ifdef _WIN32
+    auto publishGpuFrame = [&](std::shared_ptr<DecodedFrameBuffer> output) {
+        output->colorSpace = StreamColorspace(SwsColorspace(frame_->colorspace));
+        output->fullRange = frame_->color_range == AVCOL_RANGE_JPEG;
+        output->timestampMs = timestampMs;
+        output->frameIndex = frameIndex;
+        frames_.PushReady(std::move(output));
+        return true;
+    };
+#ifdef INSTA360_CUDA_D3D12
+    if (renderCopyFailed_.load())
+        cudaTransfer_.reset();
+
+    if (sharedD3D12Device_ && !renderCopyFailed_.load() && outputFormat_ == INSTA360_FMT_NV12 &&
+        frame_->format == AV_PIX_FMT_CUDA && frame_->hw_frames_ctx)
+    {
+        const auto* hwFrames = reinterpret_cast<const AVHWFramesContext*>(frame_->hw_frames_ctx->data);
+        const int width = frame_->width;
+        const int height = frame_->height;
+        if (hwFrames->sw_format == AV_PIX_FMT_NV12 && hwDeviceCtx_ &&
+            hwFrames->device_ctx == reinterpret_cast<const AVHWDeviceContext*>(hwDeviceCtx_->data) &&
+            width > 0 && height > 0 && width <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION &&
+            height <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION && frame_->data[0] && frame_->data[1] &&
+            frame_->linesize[0] >= width && frame_->linesize[1] >= width + width % 2)
+        {
+            auto* device = static_cast<ID3D12Device*>(sharedD3D12Device_);
+            if (!cudaTransfer_)
+            {
+                auto transfer = std::make_shared<CudaD3D12Transfer>();
+                if (transfer->Initialize(device, hwDeviceCtx_))
+                    cudaTransfer_ = std::move(transfer);
+            }
+
+            if (cudaTransfer_)
+            {
+                auto output = frames_.AcquireGpuFrameBuffer(width, height);
+                if (cudaTransfer_->Copy(device, *frame_, *output))
+                {
+                    if (output->gpuFrameOwner)
+                        return publishGpuFrame(std::move(output));
+                    frames_.Drop(std::move(output));
+                    return true;
+                }
+                frames_.Recycle(std::move(output));
+            }
+            cudaTransfer_.reset();
+            DisableRenderCopy();
+        }
+    }
+#endif
     if (usingSharedD3D12Device_ && !renderCopyFailed_.load() && outputFormat_ == INSTA360_FMT_NV12 &&
         hwPixFmt_ == AV_PIX_FMT_D3D12 && frame_->format == AV_PIX_FMT_D3D12)
     {
@@ -600,12 +905,7 @@ bool StreamDecoder::PublishFrame()
                 output->gpuSyncFence = d3dFrame->sync_ctx.fence;
                 output->gpuSyncFenceValue = d3dFrame->sync_ctx.fence_value;
                 output->gpuFrameOwner = std::move(ownedFrame);
-                output->colorSpace = StreamColorspace(SwsColorspace(frame_->colorspace));
-                output->fullRange = frame_->color_range == AVCOL_RANGE_JPEG;
-                output->timestampMs = timestampMs;
-                output->frameIndex = frameIndex;
-                frames_.PushReady(std::move(output));
-                return true;
+                return publishGpuFrame(std::move(output));
             }
         }
     }
@@ -691,6 +991,7 @@ void StreamDecoder::FreeResources()
 {
     zeroCopyActive_ = false;
     usingSharedD3D12Device_ = false;
+    cudaTransfer_.reset();
     avcodec_free_context(&codecCtx_);
     av_frame_free(&frame_);
     av_frame_free(&swFrame_);

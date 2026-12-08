@@ -137,6 +137,12 @@ public:
         RecycleLocked(std::move(frame));
     }
 
+    void Drop(std::shared_ptr<DecodedFrameBuffer> frame)
+    {
+        Recycle(std::move(frame));
+        ++framesDropped_;
+    }
+
     void Clear(bool resetResolution = true)
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -203,6 +209,7 @@ private:
         frame.gpuFrameOwner.reset();
         frame.isGpuFrame = false;
         frame.gpuTexture = nullptr;
+        frame.gpuUvTexture = nullptr;
         frame.gpuSubresourceIndex = 0;
         frame.gpuSyncFence = nullptr;
         frame.gpuSyncFenceValue = 0;
