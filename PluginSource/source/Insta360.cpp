@@ -99,8 +99,11 @@ private:
 };
 
 std::mutex lifecycleMutex;
+std::mutex sharedDeviceMutex;
 std::atomic<Insta360StreamState> state{INSTA360_STATE_IDLE};
 std::atomic<int> preferredOutputFormat{INSTA360_FMT_RGBA};
+std::atomic<void*> sharedD3D12Device{nullptr};
+std::atomic<bool> zeroCopyEnabled{true};
 std::array<StreamDecoder, INSTA360_STREAM_COUNT> decoders;
 Recording recording;
 std::shared_ptr<ins_camera::Camera> camera;
@@ -146,9 +149,11 @@ private:
 bool StartDecoders(Insta360CodecType codec, Insta360HwBackend backend)
 {
     const auto outputFormat = static_cast<Insta360PixelFormat>(preferredOutputFormat.load());
+    std::lock_guard<std::mutex> lock(sharedDeviceMutex);
+    void* device = zeroCopyEnabled.load() && outputFormat == INSTA360_FMT_NV12 ? GetSharedD3D12Device() : nullptr;
     for (int i = 0; i < INSTA360_STREAM_COUNT; ++i)
     {
-        if (!decoders[i].Start(i, codec, backend, true, outputFormat))
+        if (!decoders[i].Start(i, codec, backend, true, outputFormat, device))
             return false;
     }
     return true;
@@ -173,6 +178,7 @@ bool StopLocked()
     delegate.reset();
     for (auto& decoder : decoders)
         decoder.Stop();
+    ReleaseCompletedRenderUploads(true);
     recording.SetEnabled(false);
     testStream = false;
     state = INSTA360_STATE_IDLE;
@@ -309,6 +315,27 @@ extern "C" int UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API GetStreamOutputFormat(
     return preferredOutputFormat.load();
 }
 
+extern "C" int UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API SetZeroCopyEnabled(int enabled)
+{
+    std::lock_guard<std::mutex> lock(lifecycleMutex);
+    if (state != INSTA360_STATE_IDLE)
+        return -1;
+    zeroCopyEnabled = enabled != 0;
+    return 0;
+}
+
+extern "C" int UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API GetZeroCopyEnabled()
+{
+    return zeroCopyEnabled.load() ? 1 : 0;
+}
+
+extern "C" int UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API IsZeroCopyActive(int streamIndex)
+{
+    if (!ValidStream(streamIndex))
+        return -1;
+    return state == INSTA360_STATE_STREAMING && decoders[streamIndex].IsZeroCopyActive() ? 1 : 0;
+}
+
 extern "C" int UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API GetStreamColorInfo(
     int streamIndex, int* outColorSpace, int* outFullRange)
 {
@@ -364,10 +391,31 @@ BoundedFrameQueue* GetStreamFrameQueue(int streamIndex)
     return ValidStream(streamIndex) ? &decoders[streamIndex].GetFrameQueue() : nullptr;
 }
 
-void NotifyFrameRendered(int streamIndex)
+void SetSharedD3D12Device(void* d3d12Device)
+{
+    std::lock_guard<std::mutex> lock(sharedDeviceMutex);
+    sharedD3D12Device = d3d12Device;
+}
+
+void* GetSharedD3D12Device()
+{
+    return sharedD3D12Device.load();
+}
+
+void NotifyFrameRendered(int streamIndex, bool gpu)
 {
     if (ValidStream(streamIndex))
-        decoders[streamIndex].NotifyFrameRendered();
+        decoders[streamIndex].NotifyFrameRendered(gpu);
+}
+
+bool IsStreamRenderCopyDisabled(int streamIndex)
+{
+    return decoders[streamIndex].IsRenderCopyDisabled();
+}
+
+void DisableStreamRenderCopy(int streamIndex)
+{
+    decoders[streamIndex].DisableRenderCopy();
 }
 
 void ShutdownInsta360Plugin()

@@ -2,6 +2,7 @@
 
 #include "Unity/IUnityGraphics.h"
 
+#include <memory>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -41,8 +42,7 @@ public:
 	{
 	}
 
-	// Multi-stream dual-plane NV12 texture upload (Y = R8_UNORM width x height, UV = R8G8_UNORM uvW x uvH).
-	// Backends with native NV12 plane upload (D3D12, D3D11) override this to upload both planes efficiently.
+	// Multi-stream dual-plane NV12 CPU-to-GPU upload (Y = R8_UNORM, UV = R8G8_UNORM).
 	virtual bool UploadNV12TextureForStream(
 		int /*streamIndex*/,
 		void* /*yTextureHandle*/,
@@ -56,6 +56,27 @@ public:
 	{
 		return false;
 	}
+
+	// Zero-copy GPU-to-GPU NV12 copy from an AVD3D12VAFrame DXGI_FORMAT_NV12 texture on the shared D3D12 device
+	// directly into Unity's Y (R8_UNORM) and UV (R8G8_UNORM) textures with zero CPU transfer.
+	enum class CopyResult { Submitted, Pending, Failed };
+	virtual CopyResult CopyD3D12NV12TextureForStream(
+		int /*streamIndex*/,
+		void* /*srcNv12Texture*/,
+		int /*srcArraySlice*/,
+		void* /*srcSyncFence*/,
+		uint64_t /*srcSyncFenceValue*/,
+		std::shared_ptr<void> /*frameOwner*/,
+		void* /*dstYTexture*/,
+		void* /*dstUVTexture*/,
+		int /*width*/,
+		int /*height*/)
+	{
+		return CopyResult::Failed;
+	}
+
+	virtual bool IsStreamUploadPending(int /*streamIndex*/) { return false; }
+	virtual void ReleaseCompletedUploads(bool /*retirePending*/) {}
 
 	// Vertex buffer modification (sample compatibility)
 	virtual void* BeginModifyVertexBuffer(void* bufferHandle, size_t* outBufferSize) = 0;

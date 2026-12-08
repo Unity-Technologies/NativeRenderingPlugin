@@ -5,14 +5,66 @@
 #include <cstring>
 #include <limits>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <d3d12.h>
+#include <initguid.h>
+#include <d3d12video.h>
+#endif
+
 extern "C"
 {
 #include <libavutil/hwcontext.h>
 #include <libavutil/pixdesc.h>
+#ifdef _WIN32
+#include <libavutil/hwcontext_d3d12va.h>
+#endif
 }
 
 namespace
 {
+#ifdef _WIN32
+bool ConfigureSeparateD3D12Output(AVCodecContext* context)
+{
+    // The feature query below mirrors the FFmpeg 8.1 decoder's private configuration.
+    if ((avcodec_version() >> 8) != (AV_VERSION_INT(62, 28, 0) >> 8))
+        return false;
+
+    AVBufferRef* frameContext = nullptr;
+    if (avcodec_get_hw_frames_parameters(context, context->hw_device_ctx, AV_PIX_FMT_D3D12, &frameContext) < 0)
+        return false;
+
+    const auto* frames = reinterpret_cast<const AVHWFramesContext*>(frameContext->data);
+    const auto* device = static_cast<const AVD3D12VADeviceContext*>(frames->device_ctx->hwctx);
+    D3D12_FEATURE_DATA_VIDEO_DECODE_SUPPORT support{};
+    support.Configuration.DecodeProfile = context->codec_id == AV_CODEC_ID_H264
+        ? D3D12_VIDEO_DECODE_PROFILE_H264
+        : context->profile == AV_PROFILE_HEVC_MAIN_10
+            ? D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN10 : D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN;
+    support.Width = frames->width;
+    support.Height = frames->height;
+    support.DecodeFormat = frames->sw_format == AV_PIX_FMT_P010 ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+    support.FrameRate = {static_cast<UINT>(context->framerate.num), static_cast<UINT>(context->framerate.den)};
+    support.BitRate = static_cast<UINT>(context->bit_rate);
+
+    // FFmpeg 8.1 switches to separate DPB textures only for this exact decode capability.
+    // Its output fence then orders the decode write; an AVFrame ref prevents output reuse.
+    if (SUCCEEDED(device->video_device->CheckFeatureSupport(D3D12_FEATURE_VIDEO_DECODE_SUPPORT, &support, sizeof(support))) &&
+        (support.SupportFlags & D3D12_VIDEO_DECODE_SUPPORT_FLAG_SUPPORTED) &&
+        support.DecodeTier >= D3D12_VIDEO_DECODE_TIER_2 &&
+        (support.ConfigurationFlags & D3D12_VIDEO_DECODE_CONFIGURATION_FLAG_REFERENCE_ONLY_ALLOCATIONS_REQUIRED) &&
+        av_hwframe_ctx_init(frameContext) >= 0)
+    {
+        context->hw_frames_ctx = frameContext;
+        return true;
+    }
+    av_buffer_unref(&frameContext);
+    return false;
+}
+#endif
+
 int SwsColorspace(AVColorSpace colorspace)
 {
     switch (colorspace)
@@ -132,7 +184,7 @@ StreamDecoder::~StreamDecoder()
 }
 
 bool StreamDecoder::Start(int streamIndex, Insta360CodecType codec, Insta360HwBackend preferredBackend,
-    bool allowFallback, Insta360PixelFormat outputFormat)
+    bool allowFallback, Insta360PixelFormat outputFormat, void* sharedD3D12Device)
 {
     std::lock_guard<std::mutex> lifecycle(lifecycleMutex_);
     if (worker_.joinable() || streamIndex < 0 || streamIndex >= INSTA360_STREAM_COUNT ||
@@ -142,9 +194,34 @@ bool StreamDecoder::Start(int streamIndex, Insta360CodecType codec, Insta360HwBa
         return false;
 
     outputFormat_ = outputFormat;
+    renderCopyFailed_ = false;
     codec_ = avcodec_find_decoder(codec == INSTA360_CODEC_H265 ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264);
-    nextBackend_ = preferredBackend == INSTA360_HW_AUTO ? INSTA360_HW_CUDA : preferredBackend;
-    lastBackend_ = preferredBackend == INSTA360_HW_AUTO || allowFallback ? INSTA360_HW_SOFTWARE : nextBackend_;
+    backendCount_ = backendCursor_ = 0;
+    const bool automatic = preferredBackend == INSTA360_HW_AUTO;
+    Insta360HwBackend priority[] = {
+        INSTA360_HW_CUDA, INSTA360_HW_D3D12VA, INSTA360_HW_D3D11VA, INSTA360_HW_SOFTWARE
+    };
+#ifdef _WIN32
+    sharedD3D12Device_ = sharedD3D12Device;
+    if (sharedD3D12Device_)
+    {
+        static_cast<ID3D12Device*>(sharedD3D12Device_)->AddRef();
+        if (automatic && outputFormat_ == INSTA360_FMT_NV12)
+            std::swap(priority[0], priority[1]);
+    }
+#else
+    (void)sharedD3D12Device;
+#endif
+    if (!automatic)
+        backendOrder_[backendCount_++] = preferredBackend;
+    if (automatic || allowFallback)
+    {
+        for (const auto backend : priority)
+        {
+            if (backend != preferredBackend)
+                backendOrder_[backendCount_++] = backend;
+        }
+    }
 
     producedAtStart_ = frames_.GetProducedCount();
     droppedAtStart_ = frames_.GetDroppedCount();
@@ -154,7 +231,10 @@ bool StreamDecoder::Start(int streamIndex, Insta360CodecType codec, Insta360HwBa
     {
         replay_.reserve(maxReplayPackets);
         if (!codec_ || !OpenNextBackend())
+        {
+            StopLocked();
             return false;
+        }
         {
             std::lock_guard<std::mutex> lock(workMutex_);
             running_ = true;
@@ -173,9 +253,9 @@ bool StreamDecoder::Start(int streamIndex, Insta360CodecType codec, Insta360HwBa
 bool StreamDecoder::OpenNextBackend()
 {
     FreeResources();
-    while (nextBackend_ <= lastBackend_)
+    while (backendCursor_ < backendCount_)
     {
-        const auto backend = static_cast<Insta360HwBackend>(nextBackend_++);
+        const auto backend = backendOrder_[backendCursor_++];
         if (OpenBackend(backend))
             return true;
         FreeResources();
@@ -208,7 +288,35 @@ bool StreamDecoder::OpenBackend(Insta360HwBackend backend)
                 break;
             }
         }
-        if (hwPixFmt_ == AV_PIX_FMT_NONE || av_hwdevice_ctx_create(&hwDeviceCtx_, device, nullptr, nullptr, 0) < 0)
+        if (hwPixFmt_ == AV_PIX_FMT_NONE)
+            return false;
+#ifdef _WIN32
+        if (backend == INSTA360_HW_D3D12VA && sharedD3D12Device_ && outputFormat_ == INSTA360_FMT_NV12)
+        {
+            hwDeviceCtx_ = av_hwdevice_ctx_alloc(device);
+            if (hwDeviceCtx_)
+            {
+                auto* context = reinterpret_cast<AVHWDeviceContext*>(hwDeviceCtx_->data);
+                auto* d3dContext = static_cast<AVD3D12VADeviceContext*>(context->hwctx);
+                auto* d3dDevice = static_cast<ID3D12Device*>(sharedD3D12Device_);
+                d3dDevice->AddRef();
+                d3dContext->device = d3dDevice;
+                context->free = [](AVHWDeviceContext* deviceContext) {
+                    static_cast<AVD3D12VADeviceContext*>(deviceContext->hwctx)->device->Release();
+                };
+                if (av_hwdevice_ctx_init(hwDeviceCtx_) >= 0)
+                {
+                    usingSharedD3D12Device_ = true;
+                    codecCtx_->extra_hw_frames = 6;
+                }
+                else
+                {
+                    av_buffer_unref(&hwDeviceCtx_);
+                }
+            }
+        }
+#endif
+        if (!hwDeviceCtx_ && av_hwdevice_ctx_create(&hwDeviceCtx_, device, nullptr, nullptr, 0) < 0)
             return false;
         codecCtx_->hw_device_ctx = av_buffer_ref(hwDeviceCtx_);
         if (!codecCtx_->hw_device_ctx)
@@ -228,12 +336,30 @@ AVPixelFormat StreamDecoder::SelectFormat(AVCodecContext* context, const AVPixel
     {
         if (*format == decoder.hwPixFmt_)
         {
+#ifdef _WIN32
+            if (decoder.usingSharedD3D12Device_ && !ConfigureSeparateD3D12Output(context))
+                break;
+#endif
             decoder.hwFormatSelected_ = true;
             decoder.hwFormatRejected_ = false;
             decoder.activeBackend_ = decoder.openedBackend_;
             return *format;
         }
     }
+#ifdef _WIN32
+    if (decoder.usingSharedD3D12Device_ && decoder.backendCursor_ < decoder.backendCount_ &&
+        decoder.frames_.GetProducedCount() != decoder.producedAtStart_)
+    {
+        for (auto format = formats; *format != AV_PIX_FMT_NONE; ++format)
+        {
+            if (*format != context->sw_pix_fmt) continue;
+            // Preserve the bitstream state across a midstream format change.
+            decoder.DisableRenderCopy();
+            decoder.activeBackend_ = INSTA360_HW_SOFTWARE;
+            return *format;
+        }
+    }
+#endif
     // Requested HW pixel format was not offered (or rejected during renegotiation).
     // Return AV_PIX_FMT_NONE so Process() falls back cleanly through the backend chain
     // (or fails cleanly when allowFallback == false) rather than trapping in 1-thread SW mode.
@@ -313,7 +439,7 @@ void StreamDecoder::Run()
             work_.pop_front();
         }
         const bool cachedForReplay = item.packet && frames_.GetProducedCount() == producedAtStart_ &&
-            nextBackend_ <= lastBackend_ && replay_.size() < maxReplayPackets;
+            backendCursor_ < backendCount_ && replay_.size() < maxReplayPackets;
         if (cachedForReplay)
             replay_.push_back(item.packet);
 
@@ -347,7 +473,7 @@ StreamDecoder::DecodeOutcome StreamDecoder::Process(const AVPacket* packet)
 
     const DecodeOutcome initial = Decode(packet);
     if (initial != DecodeOutcome::HardwareFailure || frames_.GetProducedCount() != producedAtStart_ ||
-        nextBackend_ > lastBackend_)
+        backendCursor_ == backendCount_)
         return initial;
 
     while (OpenNextBackend())
@@ -363,7 +489,7 @@ StreamDecoder::DecodeOutcome StreamDecoder::Process(const AVPacket* packet)
             (replay_.empty() || packet != replay_.back().get()))
             replayOutcome = Decode(packet);
         if (replayOutcome != DecodeOutcome::HardwareFailure ||
-            frames_.GetProducedCount() != producedAtStart_ || nextBackend_ > lastBackend_)
+            frames_.GetProducedCount() != producedAtStart_ || backendCursor_ == backendCount_)
             return replayOutcome;
     }
     return DecodeOutcome::HardwareFailure;
@@ -440,7 +566,7 @@ int StreamDecoder::ReceiveFrames()
 
 bool StreamDecoder::ShouldRetryBackend() const
 {
-    return (hwFormatRejected_ || hwRuntimeFailed_) && nextBackend_ <= lastBackend_ &&
+    return (hwFormatRejected_ || hwRuntimeFailed_) && backendCursor_ < backendCount_ &&
         frames_.GetProducedCount() == producedAtStart_;
 }
 
@@ -450,6 +576,40 @@ bool StreamDecoder::PublishFrame()
     if (ShouldRetryBackend())
         return false;
 
+    const auto timestamp = frame_->best_effort_timestamp;
+    const auto timestampMs = timestamp == AV_NOPTS_VALUE ? 0 : timestamp;
+    const auto frameIndex = frames_.GetProducedCount() - producedAtStart_ + 1;
+#ifdef _WIN32
+    if (usingSharedD3D12Device_ && !renderCopyFailed_.load() && outputFormat_ == INSTA360_FMT_NV12 &&
+        hwPixFmt_ == AV_PIX_FMT_D3D12 && frame_->format == AV_PIX_FMT_D3D12)
+    {
+        const auto* d3dFrame = reinterpret_cast<const AVD3D12VAFrame*>(frame_->data[0]);
+        if (d3dFrame && d3dFrame->texture && d3dFrame->sync_ctx.fence && d3dFrame->sync_ctx.fence_value)
+        {
+            const auto desc = d3dFrame->texture->GetDesc();
+            if (desc.Format == DXGI_FORMAT_NV12 && frame_->width > 0 && frame_->height > 0 &&
+                desc.Width >= static_cast<UINT64>(frame_->width) && desc.Height >= static_cast<UINT>(frame_->height) &&
+                d3dFrame->subresource_index == 0 && desc.DepthOrArraySize == 1)
+            {
+                auto ownedFrame = std::shared_ptr<AVFrame>(av_frame_alloc(), [](AVFrame* f) { av_frame_free(&f); });
+                if (!ownedFrame || av_frame_ref(ownedFrame.get(), frame_) < 0)
+                    return false;
+                auto output = frames_.AcquireGpuFrameBuffer(frame_->width, frame_->height);
+                output->gpuTexture = d3dFrame->texture;
+                output->gpuSubresourceIndex = d3dFrame->subresource_index;
+                output->gpuSyncFence = d3dFrame->sync_ctx.fence;
+                output->gpuSyncFenceValue = d3dFrame->sync_ctx.fence_value;
+                output->gpuFrameOwner = std::move(ownedFrame);
+                output->colorSpace = StreamColorspace(SwsColorspace(frame_->colorspace));
+                output->fullRange = frame_->color_range == AVCOL_RANGE_JPEG;
+                output->timestampMs = timestampMs;
+                output->frameIndex = frameIndex;
+                frames_.PushReady(std::move(output));
+                return true;
+            }
+        }
+    }
+#endif
     const AVFrame* source = frame_;
     if (hwPixFmt_ != AV_PIX_FMT_NONE && frame_->format == hwPixFmt_)
     {
@@ -519,17 +679,18 @@ bool StreamDecoder::PublishFrame()
         return false;
     }
 
-    const auto timestamp = frame_->best_effort_timestamp;
     output->colorSpace = StreamColorspace(swsColorspace);
     output->fullRange = fullRange;
-    output->timestampMs = timestamp == AV_NOPTS_VALUE ? 0 : timestamp;
-    output->frameIndex = frames_.GetProducedCount() - producedAtStart_ + 1;
+    output->timestampMs = timestampMs;
+    output->frameIndex = frameIndex;
     frames_.PushReady(std::move(output));
     return true;
 }
 
 void StreamDecoder::FreeResources()
 {
+    zeroCopyActive_ = false;
+    usingSharedD3D12Device_ = false;
     avcodec_free_context(&codecCtx_);
     av_frame_free(&frame_);
     av_frame_free(&swFrame_);
@@ -560,9 +721,16 @@ void StreamDecoder::StopLocked()
         worker_.join();
     if (codecCtx_)
         avcodec_flush_buffers(codecCtx_);
-    FreeResources();
-    replay_.clear();
     frames_.Clear();
+    FreeResources();
+#ifdef _WIN32
+    if (sharedD3D12Device_)
+    {
+        static_cast<ID3D12Device*>(sharedD3D12Device_)->Release();
+        sharedD3D12Device_ = nullptr;
+    }
+#endif
+    replay_.clear();
 }
 
 void StreamDecoder::GetStats(Insta360StreamStats& stats) const

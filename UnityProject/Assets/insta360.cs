@@ -7,6 +7,7 @@ using UnityEngine.Rendering;
 public class insta360 : MonoBehaviour
 {
     public enum OutputFormat { RGBA = 0, NV12 = 1 }
+    [SerializeField] private bool enableZeroCopy = true;
     [SerializeField] private OutputFormat outputFormat = OutputFormat.NV12;
     public enum HwBackend { Auto, CUDA, D3D12VA, D3D11VA, Software }
     [SerializeField] private int width = 1280;
@@ -42,6 +43,9 @@ public class insta360 : MonoBehaviour
     [DllImport("RenderingPlugin")] private static extern void SetStreamTextureFromUnity(int streamIndex, IntPtr textureHandle, int w, int h);
     [DllImport("RenderingPlugin")] private static extern void SetStreamNV12TexturesFromUnity(int streamIndex, IntPtr yTextureHandle, IntPtr uvTextureHandle, int w, int h);
     [DllImport("RenderingPlugin")] private static extern int SetStreamOutputFormat(int format);
+    [DllImport("RenderingPlugin")] private static extern int SetZeroCopyEnabled(int enabled);
+    [DllImport("RenderingPlugin")] private static extern int GetZeroCopyEnabled();
+    [DllImport("RenderingPlugin")] private static extern int IsZeroCopyActive(int streamIndex);
     [DllImport("RenderingPlugin")] private static extern int GetStreamOutputFormat();
     [DllImport("RenderingPlugin")] private static extern int GetStreamColorInfo(int streamIndex, out int colorSpace, out int fullRange);
     [DllImport("RenderingPlugin")] private static extern int StartStream();
@@ -71,6 +75,8 @@ public class insta360 : MonoBehaviour
             CleanupOnExit();
             return;
         }
+        if (SetZeroCopyEnabled(enableZeroCopy ? 1 : 0) < 0)
+            Debug.LogWarning("Insta360 zero-copy preference could not be set.");
         useNV12 = outputFormat == OutputFormat.NV12;
         if (skyboxMaterial)
         {
@@ -144,7 +150,7 @@ public class insta360 : MonoBehaviour
         if (GetStreamResolution(index, out int w, out int h) != 0 || w <= 0 || h <= 0 ||
             (texture.width == w && texture.height == h)) return;
         SetTexture(index, ref texture, ref uvTexture, w, h);
-        Debug.Log($"Insta360 stream {index}: {w}x{h}, {(HwBackend)GetActiveDecoderBackend(index)}");
+        Debug.Log($"Insta360 stream {index}: {w}x{h}, {(HwBackend)GetActiveDecoderBackend(index)}, zeroCopy={IsZeroCopyActive(index) == 1}");
     }
 
     private IEnumerator CallPluginAtEndOfFrames()

@@ -6,6 +6,8 @@
 #include <wrl/client.h>
 #include <dxgi1_4.h>
 #include <d3d12.h>
+#include <initguid.h>
+#include <d3d12video.h>
 #include "Unity/IUnityGraphics.h"
 #include "Unity/IUnityGraphicsD3D12.h"
 #include <atomic>
@@ -13,24 +15,27 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
+#include <d3d12sdklayers.h>
+
 using Microsoft::WRL::ComPtr;
 
-#define CHECK(x) do { if (!(x)) throw std::runtime_error(std::string("Check failed at line ") + std::to_string(__LINE__) + ": " #x); } while(false)
+#define CHECK(x) do { if (!(x)) { std::cerr << "Failed at " << __LINE__ << ": " #x << std::endl; throw std::runtime_error(std::string("Check failed at line ") + std::to_string(__LINE__) + ": " #x); } } while(false)
 
 using Packet = std::vector<uint8_t>;
 using Clip = std::vector<Packet>;
 using Frame = std::shared_ptr<DecodedFrameBuffer>;
 
-Clip generateFixture(const fs::path& dir, int width, bool hevc)
+Clip generateFixture(const fs::path& dir, int width, int height, bool hevc)
 {
     const auto name = "test_" + std::to_string(width) + (hevc ? ".h265" : ".h264");
     const auto path = dir / name;
-    const auto halfSize = std::to_string(width) + "x" + std::to_string(width / 2);
+    const auto halfSize = std::to_string(width) + "x" + std::to_string(height / 2);
     const std::string topColor = (width == 1440) ? "lime" : "red";
     const std::string botColor = (width == 1440) ? "red" : "blue";
     const std::string graph = "color=c=" + topColor + ":s=" + halfSize + "[t];color=c=" +
@@ -132,6 +137,20 @@ void queueTest()
     }
     producer.join();
     CHECK(consumed > 0 && consumed + q.GetDroppedCount() == 504);
+
+    uint64_t generation;
+    q.PushReady(q.AcquireWriteBuffer(1, 4));
+    auto pending = q.TryPopLatest(&generation);
+    q.RetryLatest(std::move(pending), generation);
+    pending = q.TryPopLatest(&generation);
+    CHECK(pending && pending->width == 1);
+    q.PushReady(q.AcquireWriteBuffer(2, 4));
+    q.RetryLatest(std::move(pending), generation);
+    pending = q.TryPopLatest(&generation);
+    CHECK(pending && pending->width == 2 && q.GetQueuedCount() == 0);
+    q.Clear();
+    q.RetryLatest(std::move(pending), generation);
+    CHECK(q.GetQueuedCount() == 0);
 }
 
 namespace
@@ -393,10 +412,12 @@ void dualStreamTest(const Clip& clip)
 // ============================================================================
 namespace MockUnityD3D12
 {
+ComPtr<ID3D12InfoQueue> g_infoQueue;
 ComPtr<ID3D12Device> g_device;
 ComPtr<ID3D12CommandQueue> g_queue;
 ComPtr<ID3D12Fence> g_fence;
 std::atomic<UINT64> g_fenceValue{0};
+std::atomic<unsigned> g_frameFenceCalls{0};
 IUnityGraphicsDeviceEventCallback g_eventCb = nullptr;
 
 UnityGfxRenderer UNITY_INTERFACE_API GetRenderer() { return kUnityGfxRendererD3D12; }
@@ -411,7 +432,7 @@ ID3D12Device* UNITY_INTERFACE_API GetDevice() { return g_device.Get(); }
 IDXGISwapChain* UNITY_INTERFACE_API GetSwapChain() { return nullptr; }
 UINT32 UNITY_INTERFACE_API GetSyncInterval() { return 0; }
 UINT UNITY_INTERFACE_API GetPresentFlags() { return 0; }
-ID3D12Fence* UNITY_INTERFACE_API GetFrameFence() { return g_fence.Get(); }
+ID3D12Fence* UNITY_INTERFACE_API GetFrameFence() { ++g_frameFenceCalls; return g_fence.Get(); }
 UINT64 UNITY_INTERFACE_API GetNextFrameFenceValue() { return g_fenceValue.load() + 1; }
 UINT64 UNITY_INTERFACE_API ExecuteCommandList(ID3D12GraphicsCommandList* cmdList, int, UnityGraphicsD3D12ResourceState*)
 {
@@ -427,6 +448,23 @@ ID3D12Resource* UNITY_INTERFACE_API TextureFromRenderBuffer(UnityRenderBuffer) {
 ID3D12Resource* UNITY_INTERFACE_API TextureFromNativeTexture(UnityTextureID) { return nullptr; }
 void UNITY_INTERFACE_API ConfigureEvent(int, const UnityD3D12PluginEventConfig*) {}
 bool UNITY_INTERFACE_API CommandRecordingState(UnityGraphicsD3D12RecordingState*) { return false; }
+
+bool HasSeparateDecodeOutput(int width, int height, Insta360CodecType codec)
+{
+    ComPtr<ID3D12VideoDevice> video;
+    if (FAILED(g_device.As(&video))) return false;
+    D3D12_FEATURE_DATA_VIDEO_DECODE_SUPPORT support{};
+    support.Configuration.DecodeProfile = codec == INSTA360_CODEC_H264
+        ? D3D12_VIDEO_DECODE_PROFILE_H264 : D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN;
+    support.Width = width;
+    support.Height = height;
+    support.DecodeFormat = DXGI_FORMAT_NV12;
+    support.FrameRate = {codec == INSTA360_CODEC_H264 ? 0u : 25u, 1};
+    return SUCCEEDED(video->CheckFeatureSupport(D3D12_FEATURE_VIDEO_DECODE_SUPPORT, &support, sizeof(support))) &&
+        (support.SupportFlags & D3D12_VIDEO_DECODE_SUPPORT_FLAG_SUPPORTED) &&
+        support.DecodeTier >= D3D12_VIDEO_DECODE_TIER_2 &&
+        (support.ConfigurationFlags & D3D12_VIDEO_DECODE_CONFIGURATION_FLAG_REFERENCE_ONLY_ALLOCATIONS_REQUIRED);
+}
 
 IUnityGraphics g_graphics{};
 IUnityGraphicsD3D12v7 g_d3d12{};
@@ -457,6 +495,25 @@ void WaitGpuIdle()
         CHECK(WaitForSingleObject(ev, 10000) == WAIT_OBJECT_0);
         CloseHandle(ev);
     }
+}
+
+struct QueueGate
+{
+    ComPtr<ID3D12Fence> fence;
+
+    QueueGate()
+    {
+        CHECK(SUCCEEDED(g_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))));
+        CHECK(SUCCEEDED(g_queue->Wait(fence.Get(), 1)));
+    }
+
+    ~QueueGate() { fence->Signal(1); }
+};
+
+ULONG TextureRefCount(ID3D12Resource* texture)
+{
+    texture->AddRef();
+    return texture->Release();
 }
 
 ComPtr<ID3D12Resource> CreateGpuTextureWithFormat(int w, int h, DXGI_FORMAT fmt)
@@ -567,6 +624,8 @@ std::vector<uint8_t> ReadbackTexture(ID3D12Resource* tex, int w, int h, UINT& pi
 
 IUnityInterfaces Init()
 {
+    ComPtr<ID3D12Debug> debug;
+    if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
     ComPtr<IDXGIFactory4> factory;
     CHECK(SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))));
     ComPtr<IDXGIAdapter1> adapter;
@@ -584,6 +643,8 @@ IUnityInterfaces Init()
         CHECK(SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter))));
         CHECK(SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&g_device))));
     }
+    g_device.As(&g_infoQueue);
+    std::cout << (g_infoQueue ? "[INFO] D3D12 Debug Layer active" : "[INFO] D3D12 Debug Layer not installed") << std::endl;
     D3D12_COMMAND_QUEUE_DESC qd{};
     qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     CHECK(SUCCEEDED(g_device->CreateCommandQueue(&qd, IID_PPV_ARGS(&g_queue))));
@@ -617,11 +678,55 @@ IUnityInterfaces Init()
     return iface;
 }
 
+void ClearDebugMessages()
+{
+    if (g_infoQueue)
+        g_infoQueue->ClearStoredMessages();
+}
+
+void DumpAndCheckDebugMessages(bool failOnError)
+{
+    if (!g_infoQueue) return;
+    int errors = 0;
+    const UINT64 count = g_infoQueue->GetNumStoredMessages();
+    for (UINT64 i = 0; i < count; ++i)
+    {
+        SIZE_T size = 0;
+        if (FAILED(g_infoQueue->GetMessage(i, nullptr, &size))) break;
+        std::vector<char> storage(size);
+        auto message = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
+        if (FAILED(g_infoQueue->GetMessage(i, message, &size))) break;
+        if (message->Severity <= D3D12_MESSAGE_SEVERITY_ERROR)
+        {
+            std::cerr << "[D3D12 SEV=" << message->Severity << " ID=" << message->ID << "] " << message->pDescription << std::endl;
+            ++errors;
+        }
+    }
+    g_infoQueue->ClearStoredMessages();
+    if (g_device)
+    {
+        const HRESULT removed = g_device->GetDeviceRemovedReason();
+        if (FAILED(removed))
+        {
+            std::cerr << "[D3D12 DEVICE REMOVED] hr=0x" << std::hex << removed << std::dec << std::endl;
+            ++errors;
+        }
+    }
+    if (failOnError)
+        CHECK(errors == 0);
+}
+
+void CheckZeroDebugErrors()
+{
+    DumpAndCheckDebugMessages(true);
+}
+
 void Shutdown()
 {
     if (g_queue && g_fence) WaitGpuIdle();
     g_fence.Reset();
     g_queue.Reset();
+    g_infoQueue.Reset();
     g_device.Reset();
     g_eventCb = nullptr;
 }
@@ -632,13 +737,13 @@ void UNITY_INTERFACE_API pluginLogLine(int, const char* msg)
     std::cout << msg << "\n";
 }
 
-void pluginEndToEndD3D12Test(const fs::path& dllPath, const fs::path& dir, const Clip& clip1280, const Clip& clip1440)
+void pluginEndToEndD3D12Test(const fs::path& dllPath, const fs::path& dir, const Clip& clip1280, const Clip& clip1440, const Clip& hevc1080)
 {
     HMODULE dll = LoadLibraryExW(fs::absolute(dllPath).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     CHECK(dll != nullptr);
     struct ModuleGuard { HMODULE h; ~ModuleGuard() { FreeLibrary(h); } } modGuard{dll};
 
-    // Verify all 32 exported symbols declared in RenderingPlugin.def
+    // Verify all 35 exported symbols declared in RenderingPlugin.def
     std::ifstream def(fs::path(__FILE__).parent_path().parent_path() / "source/RenderingPlugin.def");
     std::string word;
     while (def >> word && word != "EXPORTS") {}
@@ -648,11 +753,15 @@ void pluginEndToEndD3D12Test(const fs::path& dllPath, const fs::path& dir, const
         CHECK(GetProcAddress(dll, word.c_str()) != nullptr);
         ++exports;
     }
-    CHECK(exports == 32);
+    CHECK(exports == 35);
 
 #define LOAD_API(name) auto p##name = reinterpret_cast<decltype(&::name)>(GetProcAddress(dll, #name)); CHECK(p##name != nullptr)
     LOAD_API(SetStreamNV12TexturesFromUnity);
     LOAD_API(SetStreamOutputFormat);
+    LOAD_API(SetZeroCopyEnabled);
+    LOAD_API(GetZeroCopyEnabled);
+    LOAD_API(IsZeroCopyActive);
+    CHECK(pGetZeroCopyEnabled() == 1);
     LOAD_API(GetStreamOutputFormat);
     LOAD_API(GetStreamColorInfo);
     LOAD_API(UnityPluginLoad);
@@ -816,17 +925,126 @@ void pluginEndToEndD3D12Test(const fs::path& dllPath, const fs::path& dir, const
     pUnityPluginLoad(&unityInterfaces);
     CHECK(pSetStreamOutputFormat(INSTA360_FMT_NV12) == 0 && pGetStreamOutputFormat() == INSTA360_FMT_NV12);
     ComPtr<ID3D12Resource> yTex[2], uvTex[2];
-    for (int w : {1280, 1440})
+    double timing[3]{};
+    uint64_t missedRetries = 0;
+    for (int mode = 0; mode < 3; ++mode)
     {
+        CHECK(pSetStreamOutputFormat(mode ? INSTA360_FMT_NV12 : INSTA360_FMT_RGBA) == 0);
+        CHECK(pSetZeroCopyEnabled(mode == 2) == 0);
         CHECK(pStartTestStream(INSTA360_CODEC_H264, INSTA360_HW_AUTO) == 0);
+        for (int s = 0; s < 2; ++s)
+        {
+            if (!mode) pSetStreamTextureFromUnity(s, tex1440[s].Get(), 1440, 1440);
+            else
+            {
+                yTex[s] = MockUnityD3D12::CreateGpuTextureWithFormat(1440, 1440, DXGI_FORMAT_R8_UNORM);
+                uvTex[s] = MockUnityD3D12::CreateGpuTextureWithFormat(720, 720, DXGI_FORMAT_R8G8_UNORM);
+                pSetStreamNV12TexturesFromUnity(s, yTex[s].Get(), uvTex[s].Get(), 1440, 1440);
+            }
+        }
+        auto start = std::chrono::steady_clock::now();
+        for (const auto& pkt : clip1440)
+        {
+            for (int s = 0; s < 2; ++s)
+                CHECK(pPushTestVideoPacket(s, pkt.data(), static_cast<int>(pkt.size()), ts) == 0);
+            ts += 40;
+            renderEvent(1);
+        }
+        for (int s = 0; s < 2; ++s)
+        {
+            Insta360StreamStats st{};
+            for (int attempt = 0; attempt < 500; ++attempt)
+            {
+                renderEvent(1);
+                CHECK(pGetStreamStats(s, &st) == 0);
+                if (st.framesRendered) break;
+                Sleep(1);
+            }
+            CHECK(st.framesRendered > 0);
+        }
+        MockUnityD3D12::WaitGpuIdle();
+        timing[mode] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        {
+            MockUnityD3D12::QueueGate gate;
+            auto pushFrames = [&] {
+                Insta360StreamStats old{}, current{};
+                CHECK(pGetStreamStats(0, &old) == 0);
+                for (const auto& packet : clip1440)
+                {
+                    CHECK(pPushTestVideoPacket(0, packet.data(), static_cast<int>(packet.size()), ts) == 0);
+                    ts += 40;
+                }
+                for (int attempt = 0; attempt < 500; ++attempt)
+                {
+                    CHECK(pGetStreamStats(0, &current) == 0);
+                    if (current.framesDecoded >= old.framesDecoded + clip1440.size()) break;
+                    Sleep(10);
+                }
+                CHECK(current.framesDecoded >= old.framesDecoded + clip1440.size() && current.queuedFrames > 0);
+            };
+            pushFrames();
+            Insta360StreamStats before{}, first{};
+            CHECK(pGetStreamStats(0, &before) == 0);
+            for (int attempt = 0; attempt < 500; ++attempt)
+            {
+                renderEvent(1);
+                CHECK(pGetStreamStats(0, &first) == 0);
+                if (first.framesRendered > before.framesRendered) break;
+                Sleep(1);
+            }
+            CHECK(first.framesRendered > before.framesRendered &&
+                  MockUnityD3D12::g_fence->GetCompletedValue() < MockUnityD3D12::g_fenceValue);
+            pushFrames();
+            Insta360StreamStats pending{}, retried{};
+            CHECK(pGetStreamStats(0, &pending) == 0);
+            for (int attempt = 0; attempt < 3; ++attempt)
+                renderEvent(1);
+            CHECK(pGetStreamStats(0, &retried) == 0 && retried.framesRendered == pending.framesRendered);
+            const bool keptFrame = retried.queuedFrames > 0;
+            CHECK(SUCCEEDED(gate.fence->Signal(1)));
+            MockUnityD3D12::WaitGpuIdle();
+            for (int attempt = 0; attempt < 500; ++attempt)
+            {
+                renderEvent(1);
+                CHECK(pGetStreamStats(0, &retried) == 0);
+                if (retried.framesRendered != pending.framesRendered) break;
+                Sleep(1);
+            }
+            CHECK(retried.packetsReceived == pending.packetsReceived);
+            if (!keptFrame || retried.framesRendered != pending.framesRendered + 1)
+            {
+                std::cerr << "[FAIL] delayed-fence retry in mode " << mode << std::endl;
+                ++missedRetries;
+            }
+            MockUnityD3D12::WaitGpuIdle();
+        }
+        pStopStream();
+    }
+    std::cout << "[TIMING] 1440 end-to-end D3D12: RGBA " << timing[0] << " ms | NV12 CPU " << timing[1]
+              << " ms | NV12 with zero-copy requested " << timing[2] << " ms" << std::endl;
+    for (int enabled : {0, 1})
+    for (int w : {1280, 1440, 1920})
+    {
+        if (!enabled && w == 1920) continue;
+        if (enabled && w == 1280)
+            MockUnityD3D12::ClearDebugMessages(); // Ignore FFmpeg's internal COPY-queue messages from CPU transfer tests
+        const int h = w == 1920 ? 1080 : w;
+        const auto codec = w == 1920 ? INSTA360_CODEC_H265 : INSTA360_CODEC_H264;
+        const bool expectZeroCopy = enabled && MockUnityD3D12::HasSeparateDecodeOutput(w, h, codec);
+        if (enabled)
+            std::cout << "[INFO] " << w << "x" << h << (expectZeroCopy ? " requires zero-copy" : " requires CPU staging") << std::endl;
+        CHECK(pSetZeroCopyEnabled(enabled) == 0 && pGetZeroCopyEnabled() == enabled);
+        CHECK(pStartTestStream(codec, INSTA360_HW_AUTO) == 0);
+        CHECK(pSetZeroCopyEnabled(0) == -1);
         CHECK(pSetStreamOutputFormat(INSTA360_FMT_RGBA) == -1);
-        auto pushAndRender = [&] {
-            for (const auto& pkt : (w == 1280 ? clip1280 : clip1440))
+        auto pushAndRender = [&](bool waitForUpload = false) {
+            for (const auto& pkt : (w == 1280 ? clip1280 : w == 1440 ? clip1440 : hevc1080))
             {
                 for (int s = 0; s < 2; ++s)
                     CHECK(pPushTestVideoPacket(s, pkt.data(), static_cast<int>(pkt.size()), ts) == 0);
                 ts += 40;
             }
+            uint64_t rendered[2]{};
             for (int s = 0; s < 2; ++s)
             {
                 Insta360StreamStats st{};
@@ -837,13 +1055,29 @@ void pluginEndToEndD3D12Test(const fs::path& dllPath, const fs::path& dir, const
                     Sleep(10);
                 }
                 CHECK(st.queuedFrames > 0);
+                rendered[s] = st.framesRendered;
             }
             renderEvent(1);
+            if (waitForUpload)
+            {
+                for (int s = 0; s < 2; ++s)
+                {
+                    Insta360StreamStats st{};
+                    for (int attempt = 0; attempt < 500; ++attempt)
+                    {
+                        CHECK(pGetStreamStats(s, &st) == 0);
+                        if (st.framesRendered > rendered[s]) break;
+                        renderEvent(1);
+                        Sleep(1);
+                    }
+                    CHECK(st.framesRendered > rendered[s]);
+                }
+            }
         };
         if (w == 1280)
         {
             for (int s = 0; s < 2; ++s)
-                pSetStreamTextureFromUnity(s, tex1280[s].Get(), w, w);
+                pSetStreamTextureFromUnity(s, tex1280[s].Get(), w, h);
             pushAndRender();
             for (int s = 0; s < 2; ++s)
             {
@@ -853,33 +1087,91 @@ void pluginEndToEndD3D12Test(const fs::path& dllPath, const fs::path& dir, const
         }
         for (int s = 0; s < 2; ++s)
         {
-            yTex[s] = MockUnityD3D12::CreateGpuTextureWithFormat(w, w, DXGI_FORMAT_R8_UNORM);
-            uvTex[s] = MockUnityD3D12::CreateGpuTextureWithFormat(w/2, w/2, DXGI_FORMAT_R8G8_UNORM);
-            pSetStreamNV12TexturesFromUnity(s, yTex[s].Get(), uvTex[s].Get(), w, w);
+            yTex[s] = MockUnityD3D12::CreateGpuTextureWithFormat(w, h, DXGI_FORMAT_R8_UNORM);
+            uvTex[s] = MockUnityD3D12::CreateGpuTextureWithFormat(w/2, h/2, DXGI_FORMAT_R8G8_UNORM);
+            pSetStreamNV12TexturesFromUnity(s, yTex[s].Get(), uvTex[s].Get(), w, h);
         }
-        pushAndRender();
+        pushAndRender(true);
         for (int s = 0; s < 2; ++s)
         {
             Insta360StreamStats st{};
             CHECK(pGetStreamStats(s, &st) == 0 && st.framesRendered >= 1);
+            CHECK(pIsZeroCopyActive(s) == (expectZeroCopy ? 1 : 0));
+            if (expectZeroCopy) CHECK(pGetActiveDecoderBackend(s) == INSTA360_HW_D3D12VA);
             int cs = -1, full = -1;
             CHECK(pGetStreamColorInfo(s, &cs, &full) == 0 && cs == INSTA360_CS_BT709 && full == 0);
             UINT yp = 0, uvp = 0;
-            auto y = MockUnityD3D12::ReadbackTextureWithFormat(yTex[s].Get(), w, w, 1, yp);
-            auto uv = MockUnityD3D12::ReadbackTextureWithFormat(uvTex[s].Get(), w/2, w/2, 2, uvp);
-            CHECK(yp == (w == 1280 ? 1280 : 1536) && uvp == yp);
-            verifyUnflippedNv12(y.data(), yp, uv.data(), uvp, w, w, cs, full);
+            auto y = MockUnityD3D12::ReadbackTextureWithFormat(yTex[s].Get(), w, h, 1, yp);
+            auto uv = MockUnityD3D12::ReadbackTextureWithFormat(uvTex[s].Get(), w/2, h/2, 2, uvp);
+            CHECK(yp == UINT((w + 255) & ~255) && uvp == yp);
+            verifyUnflippedNv12(y.data(), yp, uv.data(), uvp, w, h, cs, full);
         }
-        pStopStream();
+        if (expectZeroCopy && w == 1440)
+        {
+            auto badY = MockUnityD3D12::CreateGpuTextureWithFormat(w, h, DXGI_FORMAT_R8_UINT);
+            pSetStreamNV12TexturesFromUnity(0, badY.Get(), uvTex[0].Get(), w, h);
+            pushAndRender();
+            CHECK(pIsZeroCopyActive(0) == 0 && pIsZeroCopyActive(1) == 1);
+            MockUnityD3D12::WaitGpuIdle();
+            Insta360StreamStats before{}, after{};
+            CHECK(pGetStreamStats(0, &before) == 0);
+            pSetStreamNV12TexturesFromUnity(0, yTex[0].Get(), uvTex[0].Get(), w, h);
+            for (int attempt = 0; attempt < 3; ++attempt)
+            {
+                pushAndRender();
+                CHECK(pGetStreamStats(0, &after) == 0);
+                if (after.framesRendered > before.framesRendered) break;
+            }
+            CHECK(after.framesRendered > before.framesRendered);
+            CHECK(pIsZeroCopyActive(0) == 0 && pIsZeroCopyActive(1) == 1);
+            MockUnityD3D12::WaitGpuIdle();
+        }
+        if (enabled)
+            MockUnityD3D12::CheckZeroDebugErrors();
+        else
+            MockUnityD3D12::ClearDebugMessages();
+        if (enabled && (w == 1440 || w == 1920))
+        {
+            const bool unload = w == 1920;
+            yTex[0] = MockUnityD3D12::CreateGpuTextureWithFormat(w, h, DXGI_FORMAT_R8_UNORM);
+            pSetStreamNV12TexturesFromUnity(0, yTex[0].Get(), uvTex[0].Get(), w, h);
+            const auto yRef = MockUnityD3D12::TextureRefCount(yTex[0].Get());
+            MockUnityD3D12::QueueGate gate;
+            const UINT64 before = MockUnityD3D12::g_fenceValue;
+            pushAndRender(true);
+            const UINT64 submitted = MockUnityD3D12::g_fenceValue;
+            CHECK(submitted > before && MockUnityD3D12::g_fence->GetCompletedValue() < submitted);
+            auto retainedY = std::move(yTex[0]);
+            CHECK(MockUnityD3D12::TextureRefCount(retainedY.Get()) > yRef);
+            for (int s = 0; s < 2; ++s)
+            {
+                pSetStreamNV12TexturesFromUnity(s, nullptr, nullptr, 0, 0);
+                yTex[s].Reset();
+                uvTex[s].Reset();
+            }
+            const unsigned fenceCalls = MockUnityD3D12::g_frameFenceCalls;
+            auto stop = std::async(std::launch::async, unload ? pUnityPluginUnload : pStopStream);
+            const auto stopped = stop.wait_for(unload ? std::chrono::milliseconds(100) : std::chrono::milliseconds(1000));
+            const auto refsWhileBlocked = MockUnityD3D12::TextureRefCount(retainedY.Get());
+            CHECK(SUCCEEDED(gate.fence->Signal(1)));
+            stop.get();
+            CHECK(stopped == (unload ? std::future_status::timeout : std::future_status::ready));
+            CHECK(refsWhileBlocked > yRef);
+            MockUnityD3D12::WaitGpuIdle();
+            for (int attempt = 0; attempt < 100 && MockUnityD3D12::TextureRefCount(retainedY.Get()) > yRef; ++attempt)
+                Sleep(10);
+            CHECK(MockUnityD3D12::TextureRefCount(retainedY.Get()) == yRef);
+            CHECK(MockUnityD3D12::g_frameFenceCalls == fenceCalls);
+            MockUnityD3D12::CheckZeroDebugErrors();
+        }
+        else
+            pStopStream();
+        CHECK(pGetStreamState() == INSTA360_STATE_IDLE);
     }
-    CHECK(pSetStreamOutputFormat(INSTA360_FMT_RGBA) == 0);
-    CHECK(pStartTestStream(INSTA360_CODEC_H264, INSTA360_HW_AUTO) == 0);
-
-    // 4. Verify UnityPluginUnload tears down active stream cleanly without explicit StopStream()
-    pSetStreamTextureFromUnity(0, nullptr, 0, 0);
-    pSetStreamTextureFromUnity(1, nullptr, 0, 0);
-    pUnityPluginUnload();
+    MockUnityD3D12::WaitGpuIdle();
+    MockUnityD3D12::CheckZeroDebugErrors();
     CHECK(pGetStreamState() == INSTA360_STATE_IDLE);
+    CHECK(missedRetries == 0);
 }
 
 int main(int argc, char** argv)
@@ -916,9 +1208,10 @@ int main(int argc, char** argv)
             }
         } tempGuard{dir};
 
-        const auto avc1280 = generateFixture(dir, 1280, false);
-        const auto avc1440 = generateFixture(dir, 1440, false);
-        const auto hevc1280 = generateFixture(dir, 1280, true);
+        const auto avc1280 = generateFixture(dir, 1280, 1280, false);
+        const auto avc1440 = generateFixture(dir, 1440, 1440, false);
+        const auto hevc1080 = generateFixture(dir, 1920, 1080, true);
+        const auto hevc1280 = generateFixture(dir, 1280, 1280, true);
 
         runSuite("Decode backends, codecs and pixels", [&] {
             decodeClip(avc1280, 1280, INSTA360_CODEC_H264, INSTA360_HW_AUTO);
@@ -948,7 +1241,7 @@ int main(int argc, char** argv)
                 CHECK(argc == 3 && std::string(argv[1]) == "--dll");
                 dll = argv[2];
             }
-            pluginEndToEndD3D12Test(dll, dir, avc1280, avc1440);
+            pluginEndToEndD3D12Test(dll, dir, avc1280, avc1440, hevc1080);
         });
     }
     catch (const std::exception& e)

@@ -4,7 +4,9 @@ Stream dual-fisheye video from an Insta360 camera into Unity on Windows. The sam
 
 ## Pipeline
 
-Native workers decode H.264/H.265 and enqueue frames in bounded per-stream queues. Auto mode tries CUDA, D3D12VA, D3D11VA, then software. At frame end, a Unity render-thread callback uploads frames on Direct3D 11 or 12. The C# component registers textures and replaces them when the decoded dimensions change.
+Native workers decode H.264/H.265 and enqueue frames in bounded per-stream queues. At frame end, a Unity render-thread callback uploads frames on Direct3D 11 or 12. The C# component registers textures and replaces them when the decoded dimensions change.
+
+On Windows Direct3D 12, Enable Zero Copy prioritizes D3D12VA in Auto mode for NV12 output. Direct copies to Unity require 8-bit NV12 and a decode configuration where FFmpeg 8.1 uses separate reference textures. Other configurations use CPU-staged uploads. If a direct copy fails permanently, only that stream switches to CPU-staged uploads until it is restarted.
 
 ## Build and run
 
@@ -17,7 +19,7 @@ Native workers decode H.264/H.265 and enqueue frames in bounded per-stream queue
 
 The default NV12 output uploads full-resolution R8 luma and half-resolution RG16 interleaved UV. Hardware NV12 and software YUV420P decoding bypass `sws_scale`. `FishEyeSkybox.shader` flips the image vertically and converts it to RGB using the reported BT.709, BT.601 or BT.2020 matrix and limited or full range. Select RGBA under Output Format for the legacy path.
 
-Hardware frames still pass through CPU memory. Zero-copy GPU interop for CUDA/D3D12VA is next.
+Possible next steps include lens calibration and stitching metadata, gyro stabilization and live audio playback.
 
 ## Licenses
 

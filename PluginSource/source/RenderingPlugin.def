@@ -25,6 +25,9 @@ EXPORTS
    StopStream
    SetStreamOutputFormat
    GetStreamOutputFormat
+   SetZeroCopyEnabled
+   GetZeroCopyEnabled
+   IsZeroCopyActive
    GetStreamColorInfo
    GetStreamState
    GetStreamResolution

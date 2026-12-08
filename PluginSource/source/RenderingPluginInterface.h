@@ -8,7 +8,7 @@
 #include <vector>
 
 // ============================================================================
-// Shared C ABI / Internal Contracts for Insta360StreamPlugin (P0~P2)
+// Shared C ABI / Internal Contracts for Insta360StreamPlugin
 // ============================================================================
 
 enum Insta360StreamIndex : int
@@ -78,13 +78,15 @@ struct Insta360StreamStats
 
 typedef void (UNITY_INTERFACE_API *Insta360LogCallback)(int level, const char* message);
 
-// Internal decoded frame buffer supporting both legacy RGBA (vertically flipped)
-// and P2 NV12 (unflipped Y R8 + interleaved UV R8G8, flipped & color-converted in GPU shader).
+// Internal decoded frame buffer supporting:
+// 1. Zero-copy D3D12VA GPU NV12 frames (isGpuFrame == true; holds AVFrame ref until GPU copy completes)
+// 2. CPU-staged NV12 frames (yData R8 + uvData R8G8, unflipped; flipped & converted in GPU shader)
+// 3. Legacy RGBA frames (rgbaData, vertically flipped for Unity Texture2D)
 struct DecodedFrameBuffer
 {
-    std::vector<uint8_t> rgbaData;  // Used when format == INSTA360_FMT_RGBA (stride * height)
-    std::vector<uint8_t> yData;     // Used when format == INSTA360_FMT_NV12 (yStride * height)
-    std::vector<uint8_t> uvData;    // Used when format == INSTA360_FMT_NV12 (uvStride * uvHeight)
+    std::vector<uint8_t> rgbaData;  // Used when !isGpuFrame && format == INSTA360_FMT_RGBA
+    std::vector<uint8_t> yData;     // Used when !isGpuFrame && format == INSTA360_FMT_NV12
+    std::vector<uint8_t> uvData;    // Used when !isGpuFrame && format == INSTA360_FMT_NV12
     int width = 0;
     int height = 0;
     int stride = 0;       // RGBA bytes per row (width * 4)
@@ -97,13 +99,26 @@ struct DecodedFrameBuffer
     int fullRange = 0;                  // 0 = limited (MPEG), 1 = full (JPEG)
     int64_t timestampMs = 0;
     uint64_t frameIndex = 0;
+
+    // Zero-copy D3D12VA GPU surface fields (valid only when isGpuFrame == true)
+    bool isGpuFrame = false;
+    void* gpuTexture = nullptr;           // ID3D12Resource* (DXGI_FORMAT_NV12)
+    int gpuSubresourceIndex = 0;          // Array slice index in AVD3D12VAFrame
+    void* gpuSyncFence = nullptr;         // ID3D12Fence* signaled by video decode queue
+    uint64_t gpuSyncFenceValue = 0;
+    std::shared_ptr<void> gpuFrameOwner;  // Owning handle keeping AVFrame surface alive
 };
 
-// Internal bridge functions between Insta360.cpp (camera/decoder) and RenderingPlugin.cpp (render thread)
+// Internal bridge functions between Insta360.cpp (camera/decoder) and RenderingPlugin.cpp / RenderAPI_D3D12.cpp
 class BoundedFrameQueue;
 BoundedFrameQueue* GetStreamFrameQueue(int streamIndex);
-void NotifyFrameRendered(int streamIndex);
+void NotifyFrameRendered(int streamIndex, bool gpu = false);
+bool IsStreamRenderCopyDisabled(int streamIndex);
+void DisableStreamRenderCopy(int streamIndex);
 void ShutdownInsta360Plugin();
+void SetSharedD3D12Device(void* d3d12Device);
+void* GetSharedD3D12Device();
+void ReleaseCompletedRenderUploads(bool retirePending = false);
 
 // ============================================================================
 // Exported C API (Unity C# P/Invoke & Test Harness)
@@ -120,9 +135,12 @@ extern "C"
         int preferredBackend);
     void UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API StopStream();
 
-    // Output pixel format & color metadata (P2 NV12)
+    // Output pixel format, zero-copy control, and color metadata
     int  UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API SetStreamOutputFormat(int format);
     int  UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API GetStreamOutputFormat();
+    int  UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API SetZeroCopyEnabled(int enabled);
+    int  UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API GetZeroCopyEnabled();
+    int  UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API IsZeroCopyActive(int streamIndex);
     int  UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API GetStreamColorInfo(int streamIndex, int* outColorSpace, int* outFullRange);
 
     // Diagnostics & dynamic resolution query

@@ -1,5 +1,6 @@
 ﻿#include "RenderAPI.h"
 #include "PlatformBase.h"
+#include "RenderingPluginInterface.h"
 
 #include <cmath>
 
@@ -11,9 +12,14 @@
 #include <dxgi1_6.h>
 #include <initguid.h>
 #include <d3d12.h>
+#include <wrl/client.h>
 #include "d3dx12.h"
 #include "Unity/IUnityGraphicsD3D12.h"
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <system_error>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <map>
@@ -323,6 +329,11 @@ public:
 
     // These demonstrate how to submit work via ExecuteCommandList
     bool UploadNV12TextureForStream(int index, void* yHandle, void* uvHandle, int width, int height, const uint8_t* yData, int yStride, const uint8_t* uvData, int uvStride) override;
+    CopyResult CopyD3D12NV12TextureForStream(int index, void* srcNv12Texture, int srcArraySlice, void* srcSyncFence,
+        uint64_t srcSyncFenceValue, std::shared_ptr<void> frameOwner, void* dstYTexture, void* dstUVTexture,
+        int width, int height) override;
+    bool IsStreamUploadPending(int index) override;
+    void ReleaseCompletedUploads(bool retirePending) override;
     virtual void* BeginModifyTexture(void* textureHandle, int textureWidth, int textureHeight, int* outRowPitch) override;
     virtual void EndModifyTexture(void* textureHandle, int textureWidth, int textureHeight, int rowPitch, void* dataPtr) override;
     virtual void* BeginModifyVertexBuffer(void* bufferHandle, size_t* outBufferSize) override;
@@ -421,8 +432,20 @@ private:
         UINT64 fenceValue;
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
         bool isMapped;
+        std::shared_ptr<void> inFlightFrameOwner;
+        Microsoft::WRL::ComPtr<ID3D12Resource> inFlightTargets[2];
     };
+    void retire_uploads();
+    bool retire_upload_locked(StreamUploadSlot& slot);
+    bool prepare_upload_locked(StreamUploadSlot& slot);
+    void abort_modify_locked(StreamUploadSlot& slot);
     StreamUploadSlot m_textureUploads[2]{};
+    Microsoft::WRL::ComPtr<ID3D12Fence> m_uploadFence;
+    std::mutex m_uploadMutex;
+    std::condition_variable m_uploadChanged;
+    std::thread m_uploadRetirement;
+    bool m_retirePending = false;
+    bool m_stopUploadRetirement = false;
     ID3D12Resource*                s_upload_buffer{};
     ID3D12PipelineState*           m_triangle_pso{};
     D3D12_INPUT_ELEMENT_DESC       m_triangle_layout[2];
@@ -767,9 +790,12 @@ void RenderAPI_D3D12::ProcessDeviceEvent(UnityGfxDeviceEventType type, IUnityInt
         s_d3d12->ConfigureEvent(2, &config_2);
 
         initialize_and_create_resources();
+        SetSharedD3D12Device(s_d3d12 ? s_d3d12->GetDevice() : nullptr);
         break;
     case kUnityGfxDeviceEventShutdown:
+        SetSharedD3D12Device(nullptr);
         release_resources();
+        s_d3d12 = nullptr;
         break;
     }
 }
@@ -826,8 +852,7 @@ void RenderAPI_D3D12::safe_destroy(unsigned long long frameNumber, const D3D12Me
 
 void RenderAPI_D3D12::garbage_collect(bool force /*= false*/)
 {
-    ID3D12Fence* fence = s_d3d12->GetFrameFence();
-    UINT64 lastCompletedFenceValue = fence->GetCompletedValue();
+    UINT64 lastCompletedFenceValue = force ? UINT64_MAX : s_d3d12->GetFrameFence()->GetCompletedValue();
 
     DeleteQueue::iterator it = m_DeleteQueue.begin();
     while (it != m_DeleteQueue.end())
@@ -1106,7 +1131,6 @@ void RenderAPI_D3D12::initialize_and_create_resources()
 
     m_fence_event = CreateEvent(NULL, false, false, nullptr);
     m_plugin_texture_fence_event = CreateEvent(NULL, false, false, nullptr);
-
     D3D12_DESCRIPTOR_HEAP_DESC rtvDesc = {};
     rtvDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
     rtvDesc.NumDescriptors = 1;
@@ -1130,6 +1154,13 @@ void RenderAPI_D3D12::initialize_and_create_resources()
 
 void RenderAPI_D3D12::release_resources()
 {
+    m_are_resources_initialized = false;
+    {
+        std::lock_guard<std::mutex> lock(m_uploadMutex);
+        m_stopUploadRetirement = true;
+    }
+    m_uploadChanged.notify_one();
+    if (m_uploadRetirement.joinable()) m_uploadRetirement.join();
     SAFE_RELEASE(m_render_texture_cmd_list);
     SAFE_RELEASE(m_render_texture_cmd_allocator);
     SAFE_RELEASE(m_plugin_texture_cmd_list);
@@ -1152,16 +1183,14 @@ void RenderAPI_D3D12::release_resources()
     SAFE_RELEASE(m_triangle_rootsig);
     SAFE_RELEASE(m_triangle_rtv_desc_heap);
     SAFE_RELEASE(m_triangle_dsv_desc_heap);
-    for (int i = 0; i < 2; ++i)
+    for (auto& slot : m_textureUploads)
     {
-        auto& slot = m_textureUploads[i];
-        if (slot.fenceValue) wait_for_unity_frame_fence(slot.fenceValue);
-        AbortModifyTextureForStream(i, nullptr, nullptr);
+        abort_modify_locked(slot);
         SAFE_RELEASE(slot.uploadBuffer);
         SAFE_RELEASE(slot.cmdList);
         SAFE_RELEASE(slot.cmdAllocator);
-        slot.fenceValue = 0;
     }
+    m_uploadFence.Reset();
     SAFE_RELEASE(m_plugin_texture_fence);
     SAFE_RELEASE(s_upload_buffer);
     SAFE_RELEASE(m_vertex_copy_cmd_list);
@@ -1180,7 +1209,6 @@ void RenderAPI_D3D12::release_resources()
 
     garbage_collect(true);
     m_mapped_triangle_vertex_buffers.clear();
-    m_are_resources_initialized = false;
 }
 
 void RenderAPI_D3D12::record_draw_cmd_list(ID3D12CommandAllocator* cmd_alloc, ID3D12GraphicsCommandList* cmd, ID3D12RootSignature* rootsig, D3D12_CPU_DESCRIPTOR_HANDLE rtv_handle, D3D12_VERTEX_BUFFER_VIEW* vbview, const float* world_matrix, D3D12_VIEWPORT* viewport, ID3D12PipelineState* pso, ID3D12Resource* target, D3D12_RESOURCE_STATES target_state)
@@ -1393,6 +1421,173 @@ DXGI_FORMAT RenderAPI_D3D12::typeless_fmt_to_typed(DXGI_FORMAT format)
      }
 }
 
+bool RenderAPI_D3D12::retire_upload_locked(StreamUploadSlot& slot)
+{
+    // GetCompletedValue returns UINT64_MAX after device removal.
+    if (slot.fenceValue && m_uploadFence->GetCompletedValue() < slot.fenceValue) return false;
+    slot.fenceValue = 0;
+    slot.inFlightFrameOwner.reset();
+    for (auto& target : slot.inFlightTargets) target.Reset();
+    return true;
+}
+
+bool RenderAPI_D3D12::prepare_upload_locked(StreamUploadSlot& slot)
+{
+    if (!m_uploadFence)
+    {
+        m_uploadFence = s_d3d12->GetFrameFence();
+        if (!m_uploadFence) return false;
+        try
+        {
+            m_uploadRetirement = std::thread(&RenderAPI_D3D12::retire_uploads, this);
+        }
+        catch (const std::system_error&)
+        {
+            m_uploadFence.Reset();
+            return false;
+        }
+    }
+    return retire_upload_locked(slot) && m_uploadFence->GetCompletedValue() != UINT64_MAX;
+}
+
+bool RenderAPI_D3D12::IsStreamUploadPending(int index)
+{
+    std::lock_guard<std::mutex> lock(m_uploadMutex);
+    return !retire_upload_locked(m_textureUploads[index]);
+}
+
+void RenderAPI_D3D12::ReleaseCompletedUploads(bool retirePending)
+{
+    std::lock_guard<std::mutex> lock(m_uploadMutex);
+    for (auto& slot : m_textureUploads)
+        if (!retire_upload_locked(slot) && retirePending)
+            m_retirePending = true;
+    if (retirePending && m_retirePending) m_uploadChanged.notify_one();
+}
+
+void RenderAPI_D3D12::retire_uploads()
+{
+    std::unique_lock<std::mutex> lock(m_uploadMutex);
+    for (;;)
+    {
+        m_uploadChanged.wait(lock, [this] { return m_retirePending || m_stopUploadRetirement; });
+        UINT64 pending = 0;
+        for (auto& slot : m_textureUploads)
+            if (!retire_upload_locked(slot) && (!pending || slot.fenceValue < pending))
+                pending = slot.fenceValue;
+        if (!pending)
+        {
+            if (m_stopUploadRetirement) return;
+            m_retirePending = false;
+            continue;
+        }
+        // A null event waits in this thread. The cached fence is released after join.
+        auto* fence = m_uploadFence.Get();
+        lock.unlock();
+        if (FAILED(fence->SetEventOnCompletion(pending, nullptr))) Sleep(1);
+        lock.lock();
+    }
+}
+
+RenderAPI::CopyResult RenderAPI_D3D12::CopyD3D12NV12TextureForStream(int index, void* srcNv12Texture, int srcArraySlice,
+    void* srcSyncFence, uint64_t srcSyncFenceValue, std::shared_ptr<void> frameOwner,
+    void* dstYTexture, void* dstUVTexture, int width, int height)
+{
+    if (index < 0 || index >= 2 || !srcNv12Texture || !srcSyncFence || !frameOwner ||
+        !dstYTexture || !dstUVTexture || width <= 0 || height <= 0 || srcArraySlice < 0)
+        return CopyResult::Failed;
+
+    auto& slot = m_textureUploads[index];
+    std::lock_guard<std::mutex> lock(m_uploadMutex);
+    if (!s_d3d12 || !m_are_resources_initialized || !slot.cmdAllocator)
+        return CopyResult::Failed;
+    if (slot.isMapped) return CopyResult::Pending;
+
+    auto* device = s_d3d12->GetDevice();
+    auto* srcRes = static_cast<ID3D12Resource*>(srcNv12Texture);
+    auto* dstY = static_cast<ID3D12Resource*>(dstYTexture);
+    auto* dstUV = static_cast<ID3D12Resource*>(dstUVTexture);
+    for (auto* resource : {srcRes, dstY, dstUV})
+    {
+        Microsoft::WRL::ComPtr<ID3D12Device> owner;
+        if (FAILED(resource->GetDevice(IID_PPV_ARGS(&owner))) || owner.Get() != device)
+            return CopyResult::Failed;
+    }
+
+    const auto srcDesc = srcRes->GetDesc();
+    const auto yDesc = dstY->GetDesc();
+    const auto uvDesc = dstUV->GetDesc();
+    const UINT uvW = UINT(width / 2 + width % 2);
+    const UINT uvH = UINT(height / 2 + height % 2);
+    if (srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || srcDesc.Format != DXGI_FORMAT_NV12 ||
+        srcDesc.SampleDesc.Count != 1 || srcDesc.Width < UINT64(width) || srcDesc.Height < UINT(height) ||
+        UINT(srcArraySlice) >= srcDesc.DepthOrArraySize ||
+        yDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || yDesc.SampleDesc.Count != 1 ||
+        yDesc.Width != UINT64(width) || yDesc.Height != UINT(height) ||
+        typeless_fmt_to_typed(yDesc.Format) != DXGI_FORMAT_R8_UNORM ||
+        uvDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || uvDesc.SampleDesc.Count != 1 ||
+        uvDesc.Width != UINT64(uvW) || uvDesc.Height != uvH ||
+        typeless_fmt_to_typed(uvDesc.Format) != DXGI_FORMAT_R8G8_UNORM)
+        return CopyResult::Failed;
+
+    if (!prepare_upload_locked(slot))
+        return m_uploadFence && m_uploadFence->GetCompletedValue() != UINT64_MAX ? CopyResult::Pending : CopyResult::Failed;
+    const auto decoded = static_cast<ID3D12Fence*>(srcSyncFence)->GetCompletedValue();
+    if (decoded == UINT64_MAX) return CopyResult::Failed;
+    if (decoded < srcSyncFenceValue) return CopyResult::Pending;
+
+    const UINT ySrcSub = D3D12CalcSubresource(0, UINT(srcArraySlice), 0, srcDesc.MipLevels, srcDesc.DepthOrArraySize);
+    const UINT uvSrcSub = D3D12CalcSubresource(0, UINT(srcArraySlice), 1, srcDesc.MipLevels, srcDesc.DepthOrArraySize);
+    if (!slot.cmdList)
+    {
+        if (FAILED(device->CreateCommandList(
+                0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.cmdAllocator, nullptr, IID_PPV_ARGS(&slot.cmdList))))
+            return CopyResult::Failed;
+        if (FAILED(slot.cmdList->Close()))
+        {
+            SAFE_RELEASE(slot.cmdList);
+            return CopyResult::Failed;
+        }
+    }
+    if (FAILED(slot.cmdAllocator->Reset()) || FAILED(slot.cmdList->Reset(slot.cmdAllocator, nullptr)))
+    {
+        SAFE_RELEASE(slot.cmdList);
+        return CopyResult::Failed;
+    }
+
+    constexpr auto common = D3D12_RESOURCE_STATE_COMMON;
+    D3D12_RESOURCE_BARRIER barriers[] = {
+        CD3DX12_RESOURCE_BARRIER::Transition(srcRes, common, D3D12_RESOURCE_STATE_COPY_SOURCE, ySrcSub),
+        CD3DX12_RESOURCE_BARRIER::Transition(srcRes, common, D3D12_RESOURCE_STATE_COPY_SOURCE, uvSrcSub),
+        CD3DX12_RESOURCE_BARRIER::Transition(dstY, common, D3D12_RESOURCE_STATE_COPY_DEST, 0),
+        CD3DX12_RESOURCE_BARRIER::Transition(dstUV, common, D3D12_RESOURCE_STATE_COPY_DEST, 0)
+    };
+    slot.cmdList->ResourceBarrier(4, barriers);
+
+    const CD3DX12_TEXTURE_COPY_LOCATION ySrc(srcRes, ySrcSub), uvSrc(srcRes, uvSrcSub);
+    const CD3DX12_TEXTURE_COPY_LOCATION yDest(dstY, 0u), uvDest(dstUV, 0u);
+    const D3D12_BOX yBox{0, 0, 0, UINT(width), UINT(height), 1};
+    const D3D12_BOX uvBox{0, 0, 0, uvW, uvH, 1};
+    slot.cmdList->CopyTextureRegion(&yDest, 0, 0, 0, &ySrc, &yBox);
+    slot.cmdList->CopyTextureRegion(&uvDest, 0, 0, 0, &uvSrc, &uvBox);
+
+    for (auto& barrier : barriers)
+        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+    slot.cmdList->ResourceBarrier(4, barriers);
+    if (FAILED(slot.cmdList->Close()))
+    {
+        SAFE_RELEASE(slot.cmdList);
+        return CopyResult::Failed;
+    }
+
+    UnityGraphicsD3D12ResourceState states[] = {{dstY, common, common}, {dstUV, common, common}};
+    slot.inFlightTargets[0] = dstY;
+    slot.inFlightTargets[1] = dstUV;
+    slot.inFlightFrameOwner = std::move(frameOwner);
+    slot.fenceValue = submit_cmd_to_unity_worker(slot.cmdList, states, 2);
+    return CopyResult::Submitted;
+}
+
 bool RenderAPI_D3D12::UploadNV12TextureForStream(int index, void* yHandle, void* uvHandle, int width, int height, const uint8_t* yData, int yStride, const uint8_t* uvData, int uvStride)
 {
     if (index < 0 || index >= 2 || !yHandle || !uvHandle || !yData || !uvData || width <= 0 || height <= 0)
@@ -1402,6 +1597,7 @@ bool RenderAPI_D3D12::UploadNV12TextureForStream(int index, void* yHandle, void*
     if (yStride < width || uvStride / 2 < uvW) return false;
 
     auto& slot = m_textureUploads[index];
+    std::lock_guard<std::mutex> lock(m_uploadMutex);
     if (!s_d3d12 || !m_are_resources_initialized || slot.isMapped || !slot.cmdAllocator) return false;
     auto* device = s_d3d12->GetDevice();
     ID3D12Resource* resources[] = {static_cast<ID3D12Resource*>(yHandle), static_cast<ID3D12Resource*>(uvHandle)};
@@ -1414,7 +1610,7 @@ bool RenderAPI_D3D12::UploadNV12TextureForStream(int index, void* yHandle, void*
     for (int i = 0; i < 2; ++i)
         if (desc[i].Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc[i].SampleDesc.Count != 1 ||
             desc[i].Width != widths[i] || desc[i].Height != heights[i]) return false;
-    wait_for_unity_frame_fence(slot.fenceValue);
+    if (!prepare_upload_locked(slot)) return false;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp[2]{};
     UINT64 total = 0;
     for (int i = 0; i < 2; ++i)
@@ -1491,6 +1687,8 @@ bool RenderAPI_D3D12::UploadNV12TextureForStream(int index, void* yHandle, void*
         SAFE_RELEASE(slot.cmdList);
         return false;
     }
+    slot.inFlightTargets[0] = resources[0];
+    slot.inFlightTargets[1] = resources[1];
     slot.fenceValue = submit_cmd_to_unity_worker(slot.cmdList, states, 2);
     return true;
 }
@@ -1507,13 +1705,15 @@ void RenderAPI_D3D12::EndModifyTexture(void* handle, int w, int h, int pitch, vo
 
 void* RenderAPI_D3D12::BeginModifyTextureForStream(int index, void* handle, int w, int h, int* pitch)
 {
-    if (index < 0 || index >= 2 || !handle || !pitch || !s_d3d12 || !m_are_resources_initialized || w <= 0 || h <= 0)
+    if (index < 0 || index >= 2 || !handle || !pitch || w <= 0 || h <= 0)
         return nullptr;
     auto& slot = m_textureUploads[index];
+    std::lock_guard<std::mutex> lock(m_uploadMutex);
+    if (!s_d3d12 || !m_are_resources_initialized) return nullptr;
     auto desc = static_cast<ID3D12Resource*>(handle)->GetDesc();
     if (slot.isMapped || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Width != UINT64(w) || desc.Height != UINT(h))
         return nullptr;
-    wait_for_unity_frame_fence(slot.fenceValue);
+    if (!prepare_upload_locked(slot)) return nullptr;
     UINT64 requiredBytes = 0, rowBytes = 0;
     UINT rows = 0;
     s_d3d12->GetDevice()->GetCopyableFootprints(&desc, 0, 1, 0, &slot.footprint, &rows, &rowBytes, &requiredBytes);
@@ -1532,6 +1732,12 @@ void RenderAPI_D3D12::AbortModifyTextureForStream(int index, void*, void*)
 {
     if (index < 0 || index >= 2) return;
     auto& slot = m_textureUploads[index];
+    std::lock_guard<std::mutex> lock(m_uploadMutex);
+    abort_modify_locked(slot);
+}
+
+void RenderAPI_D3D12::abort_modify_locked(StreamUploadSlot& slot)
+{
     if (slot.isMapped && slot.uploadBuffer) slot.uploadBuffer->Unmap(0, nullptr);
     slot.isMapped = false;
 }
@@ -1540,8 +1746,9 @@ bool RenderAPI_D3D12::EndModifyTextureForStream(int index, void* handle, int, in
 {
     if (index < 0 || index >= 2) return false;
     auto& slot = m_textureUploads[index];
+    std::lock_guard<std::mutex> lock(m_uploadMutex);
     if (!slot.isMapped) return false;
-    AbortModifyTextureForStream(index, handle, nullptr);
+    abort_modify_locked(slot);
     if (!handle || !s_d3d12 || !slot.cmdAllocator || !slot.uploadBuffer) return false;
 
     if (!slot.cmdList)
@@ -1587,6 +1794,7 @@ bool RenderAPI_D3D12::EndModifyTextureForStream(int index, void* handle, int, in
     resource_states.expected = D3D12_RESOURCE_STATE_COMMON;
     resource_states.current = D3D12_RESOURCE_STATE_COMMON;
 
+    slot.inFlightTargets[0] = resource;
     slot.fenceValue = submit_cmd_to_unity_worker(slot.cmdList, &resource_states, 1);
     return true;
 }
@@ -1784,10 +1992,10 @@ void RenderAPI_D3D12::setRenderTextureResource(UnityRenderBuffer rb)
     }
 
     D3D12_RESOURCE_DESC desc = rb_resource->GetDesc();
-    m_texture_width = desc.Width;
-    m_texture_height = desc.Height;
     assert(desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D);
     assert(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    m_texture_width = static_cast<UINT>(desc.Width);
+    m_texture_height = desc.Height;
 
     m_render_texture = rb_resource;
 

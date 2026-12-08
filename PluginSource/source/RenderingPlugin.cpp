@@ -151,52 +151,69 @@ extern "C" void UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API RegisterPlugin()
 
 static RenderAPI* s_CurrentAPI = NULL;
 static UnityGfxRenderer s_DeviceType = kUnityGfxRendererNull;
+static std::mutex g_ApiMutex;
 
 //static RenderAPI* s_CurrentAPI2 = NULL; // To prevent from bottle neck when Updating Textures only with one RenderAPIz
 //static UnityGfxRenderer s_DeviceType2 = kUnityGfxRendererNull;
 
 
+void ReleaseCompletedRenderUploads(bool retirePending)
+{
+    std::lock_guard<std::mutex> lock(g_ApiMutex);
+    if (s_CurrentAPI) s_CurrentAPI->ReleaseCompletedUploads(retirePending);
+}
+
 static void UNITY_INTERFACE_API OnGraphicsDeviceEvent(UnityGfxDeviceEventType eventType)
 {
-	// Create graphics API implementation upon initialization
-	if (eventType == kUnityGfxDeviceEventInitialize)
-	{
-		assert(s_CurrentAPI == NULL);
-		s_DeviceType = s_Graphics->GetRenderer();
-		s_CurrentAPI = CreateRenderAPI(s_DeviceType);
-	}
+    if (eventType == kUnityGfxDeviceEventShutdown)
+    {
+        SetSharedD3D12Device(nullptr);
+        ShutdownInsta360Plugin();
+        {
+            std::lock_guard<std::mutex> lock(g_TextureMutex);
+            for (auto& texture : g_StreamTextures) texture = {};
+        }
+        RenderAPI* api;
+        {
+            std::lock_guard<std::mutex> lock(g_ApiMutex);
+            api = s_CurrentAPI;
+            s_CurrentAPI = NULL;
+            s_DeviceType = kUnityGfxRendererNull;
+        }
+        if (api)
+        {
+            api->ProcessDeviceEvent(eventType, s_UnityInterfaces);
+            delete api;
+        }
+        return;
+    }
 
-	// Let the implementation process the device related events
-	if (s_CurrentAPI)
-	{
-		s_CurrentAPI->ProcessDeviceEvent(eventType, s_UnityInterfaces);
-	}
-
-	// Cleanup graphics API implementation upon shutdown
-	if (eventType == kUnityGfxDeviceEventShutdown)
-	{
-		ShutdownInsta360Plugin();
-        std::lock_guard<std::mutex> lock(g_TextureMutex);
-        for (auto& texture : g_StreamTextures) texture = {};
-        delete s_CurrentAPI;
-		s_CurrentAPI = NULL;
-		s_DeviceType = kUnityGfxRendererNull;
-	}
+    std::lock_guard<std::mutex> lock(g_ApiMutex);
+    if (eventType == kUnityGfxDeviceEventInitialize)
+    {
+        assert(s_CurrentAPI == NULL);
+        s_DeviceType = s_Graphics->GetRenderer();
+        s_CurrentAPI = CreateRenderAPI(s_DeviceType);
+    }
+    if (s_CurrentAPI) s_CurrentAPI->ProcessDeviceEvent(eventType, s_UnityInterfaces);
 }
 
 static void UpdateStreamTexture(int index)
 {
-    RegisteredTexture texture;
-    {
-        std::lock_guard<std::mutex> lock(g_TextureMutex);
-        texture = g_StreamTextures[index];
-    }
+    std::unique_lock<std::mutex> apiLock(g_ApiMutex);
+    if (!s_CurrentAPI) return;
+    std::unique_lock<std::mutex> textureLock(g_TextureMutex);
+    const auto texture = g_StreamTextures[index];
     if (!texture.handle || (texture.isNV12 && !texture.uvHandle) || texture.width <= 0 || texture.height <= 0) return;
+    if (s_CurrentAPI->IsStreamUploadPending(index)) return;
     auto* queue = GetStreamFrameQueue(index);
-    auto frame = queue ? queue->TryPopLatest() : nullptr;
+    uint64_t generation;
+    auto frame = queue ? queue->TryPopLatest(&generation) : nullptr;
     if (!frame) return;
     if (frame->format != (texture.isNV12 ? INSTA360_FMT_NV12 : INSTA360_FMT_RGBA) || texture.width != frame->width || texture.height != frame->height)
     {
+        textureLock.unlock();
+        apiLock.unlock();
         using Clock = std::chrono::steady_clock;
         static Clock::time_point nextWarning[INSTA360_STREAM_COUNT];
         auto now = Clock::now();
@@ -210,6 +227,27 @@ static void UpdateStreamTexture(int index)
     }
     if (texture.isNV12)
     {
+        if (frame->isGpuFrame)
+        {
+            if (!IsStreamRenderCopyDisabled(index))
+            {
+                const auto result = s_CurrentAPI->CopyD3D12NV12TextureForStream(
+                    index, frame->gpuTexture, frame->gpuSubresourceIndex, frame->gpuSyncFence,
+                    frame->gpuSyncFenceValue, frame->gpuFrameOwner,
+                    texture.handle, texture.uvHandle, texture.width, texture.height);
+                if (result == RenderAPI::CopyResult::Submitted)
+                    NotifyFrameRendered(index, true);
+                else if (result == RenderAPI::CopyResult::Failed)
+                    DisableStreamRenderCopy(index);
+                else
+                {
+                    queue->RetryLatest(std::move(frame), generation);
+                    return;
+                }
+            }
+            queue->Recycle(std::move(frame));
+            return;
+        }
         if (frame->uvWidth == frame->width / 2 + frame->width % 2 &&
             frame->uvHeight == frame->height / 2 + frame->height % 2 &&
             frame->yStride >= frame->width && frame->uvStride / 2 >= frame->uvWidth &&
@@ -245,8 +283,11 @@ static void UpdateStreamTexture(int index)
 
 static void UNITY_INTERFACE_API OnRenderEvent(int eventID)
 {
-    if (s_CurrentAPI && eventID == 1)
+    if (eventID == 1)
+    {
+        ReleaseCompletedRenderUploads();
         for (int i = 0; i < INSTA360_STREAM_COUNT; ++i) UpdateStreamTexture(i);
+    }
 }
 
 extern "C" UnityRenderingEvent UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API GetRenderEventFunc()
@@ -260,35 +301,42 @@ extern "C" UnityRenderingEvent UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API GetRen
 
 extern "C" UNITY_INTERFACE_EXPORT void* UNITY_INTERFACE_API GetRenderTexture()
 {
+    std::lock_guard<std::mutex> lock(g_ApiMutex);
 	return s_CurrentAPI ? s_CurrentAPI->getRenderTexture() : 0;
 }
 
 extern "C" UNITY_INTERFACE_EXPORT void UNITY_INTERFACE_API SetRenderTexture(UnityRenderBuffer rb)
 {
+    std::lock_guard<std::mutex> lock(g_ApiMutex);
 	if (s_CurrentAPI) s_CurrentAPI->setRenderTextureResource(rb);
 }
 
 extern "C" UNITY_INTERFACE_EXPORT bool UNITY_INTERFACE_API IsSwapChainAvailable()
 {
+    std::lock_guard<std::mutex> lock(g_ApiMutex);
 	return s_CurrentAPI ? s_CurrentAPI->isSwapChainAvailable() : 0;
 }
 
 extern "C" UNITY_INTERFACE_EXPORT unsigned int UNITY_INTERFACE_API GetPresentFlags()
 {
+    std::lock_guard<std::mutex> lock(g_ApiMutex);
 	return s_CurrentAPI ? s_CurrentAPI->getPresentFlags() : 0;
 }
 
 extern "C" UNITY_INTERFACE_EXPORT unsigned int UNITY_INTERFACE_API GetSyncInterval()
 {
+    std::lock_guard<std::mutex> lock(g_ApiMutex);
 	return s_CurrentAPI ? s_CurrentAPI->getSyncInterval() : 0;
 }
 
 extern "C" UNITY_INTERFACE_EXPORT unsigned int UNITY_INTERFACE_API GetBackBufferWidth()
 {
+    std::lock_guard<std::mutex> lock(g_ApiMutex);
 	return s_CurrentAPI ? s_CurrentAPI->getBackbufferWidth() : 0;
 }
 
 extern "C" UNITY_INTERFACE_EXPORT unsigned int UNITY_INTERFACE_API GetBackBufferHeight()
 {
+    std::lock_guard<std::mutex> lock(g_ApiMutex);
 	return s_CurrentAPI ? s_CurrentAPI->getBackbufferHeight() : 0;
 }

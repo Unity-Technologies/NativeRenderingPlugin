@@ -17,16 +17,20 @@ public:
     ~StreamDecoder();
 
     bool Start(int streamIndex, Insta360CodecType codec, Insta360HwBackend preferredBackend,
-        bool allowFallback = true, Insta360PixelFormat outputFormat = INSTA360_FMT_RGBA);
+        bool allowFallback = true, Insta360PixelFormat outputFormat = INSTA360_FMT_RGBA,
+        void* sharedD3D12Device = nullptr);
     bool EnqueuePacket(const uint8_t* data, size_t size, int64_t timestampMs);
     bool Flush(int timeoutMs = 2000);
     void Stop();
 
     Insta360HwBackend GetActiveBackend() const { return activeBackend_; }
+    bool IsZeroCopyActive() const { return !renderCopyFailed_.load() && zeroCopyActive_.load(); }
     BoundedFrameQueue& GetFrameQueue() { return frames_; }
     void GetStats(Insta360StreamStats& stats) const;
     Insta360StreamStats GetStats() const;
-    void NotifyFrameRendered() { ++framesRendered_; }
+    void NotifyFrameRendered(bool gpu = false) { ++framesRendered_; zeroCopyActive_ = gpu; }
+    bool IsRenderCopyDisabled() const { return renderCopyFailed_.load(); }
+    void DisableRenderCopy() { renderCopyFailed_ = true; zeroCopyActive_ = false; }
 
 private:
     struct Work
@@ -77,8 +81,13 @@ private:
     AVFrame* swFrame_ = nullptr;
     SwsContext* sws_ = nullptr;
     Insta360PixelFormat outputFormat_ = INSTA360_FMT_RGBA;
-    int nextBackend_ = INSTA360_HW_SOFTWARE;
-    int lastBackend_ = INSTA360_HW_SOFTWARE;
+    void* sharedD3D12Device_ = nullptr;
+    bool usingSharedD3D12Device_ = false;
+    std::atomic<bool> renderCopyFailed_{false};
+    std::atomic<bool> zeroCopyActive_{false};
+    Insta360HwBackend backendOrder_[4]{};
+    size_t backendCount_ = 0;
+    size_t backendCursor_ = 0;
     Insta360HwBackend openedBackend_ = INSTA360_HW_SOFTWARE;
     std::atomic<Insta360HwBackend> activeBackend_{INSTA360_HW_AUTO};
     std::vector<std::shared_ptr<AVPacket>> replay_;
