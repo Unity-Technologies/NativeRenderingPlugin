@@ -6,6 +6,8 @@ using UnityEngine.Rendering;
 
 public class insta360 : MonoBehaviour
 {
+    public enum OutputFormat { RGBA = 0, NV12 = 1 }
+    [SerializeField] private OutputFormat outputFormat = OutputFormat.NV12;
     public enum HwBackend { Auto, CUDA, D3D12VA, D3D11VA, Software }
     [SerializeField] private int width = 1280;
     [SerializeField] private int height = 1280;
@@ -38,6 +40,10 @@ public class insta360 : MonoBehaviour
 
     [DllImport("RenderingPlugin")] private static extern IntPtr GetRenderEventFunc();
     [DllImport("RenderingPlugin")] private static extern void SetStreamTextureFromUnity(int streamIndex, IntPtr textureHandle, int w, int h);
+    [DllImport("RenderingPlugin")] private static extern void SetStreamNV12TexturesFromUnity(int streamIndex, IntPtr yTextureHandle, IntPtr uvTextureHandle, int w, int h);
+    [DllImport("RenderingPlugin")] private static extern int SetStreamOutputFormat(int format);
+    [DllImport("RenderingPlugin")] private static extern int GetStreamOutputFormat();
+    [DllImport("RenderingPlugin")] private static extern int GetStreamColorInfo(int streamIndex, out int colorSpace, out int fullRange);
     [DllImport("RenderingPlugin")] private static extern int StartStream();
     [DllImport("RenderingPlugin")] private static extern int StartStreamWithConfig(int videoResolution, int videoBitrate, int enableAudio, int usingLrv, int preferredBackend);
     [DllImport("RenderingPlugin")] private static extern void StopStream();
@@ -50,15 +56,30 @@ public class insta360 : MonoBehaviour
     [DllImport("RenderingPlugin")] private static extern void StartSaveVideo();
     [DllImport("RenderingPlugin")] private static extern void StopSaveVideo();
 
-    private Texture2D frontTexture, backTexture;
+    private Texture2D frontTexture, backTexture, frontUVTexture, backUVTexture;
+    private int lastColorSpace = -1, lastFullRange = -1;
+    private bool useNV12;
     private bool isCleanedUp = true;
 
     private void Start()
     {
         SetLogCallback(NativeLog);
         isCleanedUp = false;
-        SetTexture(0, ref frontTexture, width, height);
-        SetTexture(1, ref backTexture, width, height);
+        if (SetStreamOutputFormat((int)outputFormat) < 0)
+        {
+            Debug.LogError("Insta360 output format could not be set.");
+            CleanupOnExit();
+            return;
+        }
+        useNV12 = outputFormat == OutputFormat.NV12;
+        if (skyboxMaterial)
+        {
+            if (useNV12) skyboxMaterial.EnableKeyword("USE_NV12");
+            else skyboxMaterial.DisableKeyword("USE_NV12");
+            skyboxMaterial.SetFloat("_UseNV12", useNV12 ? 1 : 0);
+        }
+        SetTexture(0, ref frontTexture, ref frontUVTexture, width, height);
+        SetTexture(1, ref backTexture, ref backUVTexture, width, height);
         SetVideoFilePath(string.IsNullOrEmpty(videoFilePath) ? Application.persistentDataPath + "/" : videoFilePath);
         if (StartStreamWithConfig(videoResolution, checked(videoBitrateMbps * 1024 * 1024), 0, 0, (int)preferredBackend) != 0)
         {
@@ -70,34 +91,59 @@ public class insta360 : MonoBehaviour
         StartCoroutine(CallPluginAtEndOfFrames());
     }
 
-    private void SetTexture(int index, ref Texture2D texture, int w, int h)
+    private void SetTexture(int index, ref Texture2D texture, ref Texture2D uvTexture, int w, int h)
     {
         w = Mathf.Max(1, w);
         h = Mathf.Max(1, h);
         var previous = texture;
-        texture = new Texture2D(w, h, TextureFormat.RGBA32, false)
+        var previousUV = uvTexture;
+        texture = CreateTexture(w, h, useNV12 ? TextureFormat.R8 : TextureFormat.RGBA32, useNV12);
+        uvTexture = useNV12 ? CreateTexture((w + 1) / 2, (h + 1) / 2, TextureFormat.RG16, true) : null;
+        if (skyboxMaterial)
+        {
+            skyboxMaterial.SetTexture(index == 0 ? "_FrontTex" : "_BackTex", texture);
+            if (useNV12 || previousUV)
+                skyboxMaterial.SetTexture(index == 0 ? "_FrontUVTex" : "_BackUVTex", uvTexture);
+        }
+        if (useNV12)
+            SetStreamNV12TexturesFromUnity(index, texture.GetNativeTexturePtr(), uvTexture.GetNativeTexturePtr(), w, h);
+        else
+            SetStreamTextureFromUnity(index, texture.GetNativeTexturePtr(), w, h);
+        if (previous) Destroy(previous);
+        if (previousUV) Destroy(previousUV);
+    }
+
+    private static Texture2D CreateTexture(int w, int h, TextureFormat format, bool linear)
+    {
+        var texture = new Texture2D(w, h, format, false, linear)
         {
             filterMode = FilterMode.Bilinear,
             wrapMode = TextureWrapMode.Clamp
         };
         texture.Apply(false, false);
-        if (skyboxMaterial) skyboxMaterial.SetTexture(index == 0 ? "_FrontTex" : "_BackTex", texture);
-        SetStreamTextureFromUnity(index, texture.GetNativeTexturePtr(), w, h);
-        if (previous) Destroy(previous);
+        return texture;
     }
 
     private void Update()
     {
         if (isCleanedUp) return;
-        Resize(0, ref frontTexture);
-        Resize(1, ref backTexture);
+        Resize(0, ref frontTexture, ref frontUVTexture);
+        Resize(1, ref backTexture, ref backUVTexture);
+        if (!useNV12 || !skyboxMaterial) return;
+        if (GetStreamColorInfo(0, out int cs, out int fullRange) != 0 &&
+            GetStreamColorInfo(1, out cs, out fullRange) != 0) return;
+        if (cs == lastColorSpace && fullRange == lastFullRange) return;
+        skyboxMaterial.SetFloat("_ColorSpace", cs);
+        skyboxMaterial.SetFloat("_FullRange", fullRange);
+        lastColorSpace = cs;
+        lastFullRange = fullRange;
     }
 
-    private void Resize(int index, ref Texture2D texture)
+    private void Resize(int index, ref Texture2D texture, ref Texture2D uvTexture)
     {
         if (GetStreamResolution(index, out int w, out int h) != 0 || w <= 0 || h <= 0 ||
             (texture.width == w && texture.height == h)) return;
-        SetTexture(index, ref texture, w, h);
+        SetTexture(index, ref texture, ref uvTexture, w, h);
         Debug.Log($"Insta360 stream {index}: {w}x{h}, {(HwBackend)GetActiveDecoderBackend(index)}");
     }
 
@@ -122,6 +168,8 @@ public class insta360 : MonoBehaviour
         if (isCleanedUp) return;
         isCleanedUp = true;
         StopAllCoroutines();
+        SetStreamNV12TexturesFromUnity(0, IntPtr.Zero, IntPtr.Zero, 0, 0);
+        SetStreamNV12TexturesFromUnity(1, IntPtr.Zero, IntPtr.Zero, 0, 0);
         SetStreamTextureFromUnity(0, IntPtr.Zero, 0, 0);
         SetStreamTextureFromUnity(1, IntPtr.Zero, 0, 0);
         StopSaveVideo();
@@ -129,6 +177,9 @@ public class insta360 : MonoBehaviour
         SetLogCallback(null);
         Destroy(frontTexture);
         Destroy(backTexture);
+        Destroy(frontUVTexture);
+        Destroy(backUVTexture);
+        frontTexture = backTexture = frontUVTexture = backUVTexture = null;
     }
 #else
     private void Start() => Debug.LogWarning("Insta360 streaming requires Windows.");

@@ -247,6 +247,69 @@ Frame decodeClip(const Clip& clip, int w, Insta360CodecType codec, Insta360HwBac
     return f;
 }
 
+void verifyUnflippedNv12(const uint8_t* yPlane, int yPitch, const uint8_t* uvPlane, int uvPitch,
+    int width, int height, int colorSpace, int fullRange)
+{
+    const double matrices[][4] = {
+        {1.5748, 0.187324, 0.468124, 1.8556},
+        {1.402, 0.344136, 0.714136, 1.772},
+        {1.4746, 0.164553, 0.571353, 1.8814}
+    };
+    CHECK(colorSpace >= 0 && colorSpace <= 2);
+    const auto& m = matrices[colorSpace];
+    for (int y : {16, height / 4, height * 3 / 4, height - 17})
+    {
+        const int sampleY = height - 1 - y;
+        const int channel = width == 1440 ? int(y >= height / 2) : (y < height / 2 ? 2 : 0);
+        for (int x : {16, width / 2, width - 17})
+        {
+            double luma = yPlane[sampleY * yPitch + x];
+            const auto uv = uvPlane + sampleY / 2 * uvPitch + x / 2 * 2;
+            double u = uv[0] - 128, v = uv[1] - 128;
+            if (!fullRange)
+            {
+                luma = (luma - 16) * 255 / 219;
+                u *= 255.0 / 224;
+                v *= 255.0 / 224;
+            }
+            const double rgb[] = {luma + m[0]*v, luma - m[1]*u - m[2]*v, luma + m[3]*u};
+            for (int c = 0; c < 3; ++c)
+                CHECK(c == channel ? rgb[c] > 180 : rgb[c] < 60);
+        }
+    }
+}
+
+double decodeFormat(const Clip& clip, int w, Insta360CodecType codec, Insta360HwBackend backend,
+    Insta360PixelFormat format = INSTA360_FMT_NV12)
+{
+    StreamDecoder decoder;
+    if (!decoder.Start(0, codec, backend, backend == INSTA360_HW_AUTO, format))
+    {
+        if (backend == INSTA360_HW_D3D12VA || backend == INSTA360_HW_D3D11VA)
+        {
+            std::cout << "[UNAVAILABLE] backend " << backend << " initialization (NV12)\n";
+            return 0.0;
+        }
+        throw std::runtime_error("Decoder start failed");
+    }
+    auto start = std::chrono::steady_clock::now();
+    CHECK(feedClip(decoder, clip));
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    auto& queue = decoder.GetFrameQueue();
+    auto f = queue.TryPopLatest();
+    CHECK(f && f->format == format && f->width == w && f->height == w);
+    CHECK(validBackend(decoder.GetActiveBackend()) && (backend == INSTA360_HW_AUTO || decoder.GetActiveBackend() == backend));
+    if (format == INSTA360_FMT_NV12)
+    {
+        int cs = -1, full = -1;
+        CHECK(queue.GetLatestColorInfo(cs, full) && cs == INSTA360_CS_BT709 && full == 0);
+        CHECK(f->yStride == w && f->uvStride == w);
+        CHECK(f->yData.size() == size_t(w)*w && f->uvData.size() == size_t(w)*w/2);
+        verifyUnflippedNv12(f->yData.data(), w, f->uvData.data(), w, w, w, cs, full);
+    }
+    return ms;
+}
+
 void preIdrInvalidDataDoesNotDemoteHwTest(const Clip& avc)
 {
     // Regression test for REV-1 Defect #2:
@@ -396,7 +459,7 @@ void WaitGpuIdle()
     }
 }
 
-ComPtr<ID3D12Resource> CreateGpuTexture(int w, int h)
+ComPtr<ID3D12Resource> CreateGpuTextureWithFormat(int w, int h, DXGI_FORMAT fmt)
 {
     D3D12_HEAP_PROPERTIES props{};
     props.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -407,7 +470,7 @@ ComPtr<ID3D12Resource> CreateGpuTexture(int w, int h)
     desc.Height = static_cast<UINT>(h);
     desc.DepthOrArraySize = 1;
     desc.MipLevels = 1;
-    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.Format = fmt;
     desc.SampleDesc.Count = 1;
     ComPtr<ID3D12Resource> tex;
     CHECK(SUCCEEDED(g_device->CreateCommittedResource(
@@ -415,7 +478,12 @@ ComPtr<ID3D12Resource> CreateGpuTexture(int w, int h)
     return tex;
 }
 
-std::vector<uint8_t> ReadbackTexture(ID3D12Resource* tex, int expectedW, int expectedH, UINT& outPitch)
+ComPtr<ID3D12Resource> CreateGpuTexture(int w, int h)
+{
+    return CreateGpuTextureWithFormat(w, h, DXGI_FORMAT_R8G8B8A8_UNORM);
+}
+
+std::vector<uint8_t> ReadbackTextureWithFormat(ID3D12Resource* tex, int expectedW, int expectedH, int bytesPerPixel, UINT& outPitch)
 {
     WaitGpuIdle();
     const auto texDesc = tex->GetDesc();
@@ -477,7 +545,7 @@ std::vector<uint8_t> ReadbackTexture(ID3D12Resource* tex, int expectedW, int exp
     void* mapped = nullptr;
     D3D12_RANGE readRange{ 0, static_cast<SIZE_T>(totalBytes) };
     CHECK(SUCCEEDED(rb->Map(0, &readRange, &mapped)));
-    const size_t activeRowBytes = static_cast<size_t>(expectedW) * 4;
+    const size_t activeRowBytes = static_cast<size_t>(expectedW) * bytesPerPixel;
     CHECK(totalBytes >= static_cast<UINT64>(expectedH - 1) * outPitch + activeRowBytes);
     std::vector<uint8_t> out(static_cast<size_t>(outPitch) * expectedH, 0);
     for (int y = 0; y < expectedH; ++y)
@@ -490,6 +558,11 @@ std::vector<uint8_t> ReadbackTexture(ID3D12Resource* tex, int expectedW, int exp
     D3D12_RANGE emptyWriteRange{ 0, 0 };
     rb->Unmap(0, &emptyWriteRange);
     return out;
+}
+
+std::vector<uint8_t> ReadbackTexture(ID3D12Resource* tex, int w, int h, UINT& pitch)
+{
+    return ReadbackTextureWithFormat(tex, w, h, 4, pitch);
 }
 
 IUnityInterfaces Init()
@@ -565,7 +638,7 @@ void pluginEndToEndD3D12Test(const fs::path& dllPath, const fs::path& dir, const
     CHECK(dll != nullptr);
     struct ModuleGuard { HMODULE h; ~ModuleGuard() { FreeLibrary(h); } } modGuard{dll};
 
-    // Verify all 28 exported symbols declared in RenderingPlugin.def
+    // Verify all 32 exported symbols declared in RenderingPlugin.def
     std::ifstream def(fs::path(__FILE__).parent_path().parent_path() / "source/RenderingPlugin.def");
     std::string word;
     while (def >> word && word != "EXPORTS") {}
@@ -575,9 +648,13 @@ void pluginEndToEndD3D12Test(const fs::path& dllPath, const fs::path& dir, const
         CHECK(GetProcAddress(dll, word.c_str()) != nullptr);
         ++exports;
     }
-    CHECK(exports == 28);
+    CHECK(exports == 32);
 
 #define LOAD_API(name) auto p##name = reinterpret_cast<decltype(&::name)>(GetProcAddress(dll, #name)); CHECK(p##name != nullptr)
+    LOAD_API(SetStreamNV12TexturesFromUnity);
+    LOAD_API(SetStreamOutputFormat);
+    LOAD_API(GetStreamOutputFormat);
+    LOAD_API(GetStreamColorInfo);
     LOAD_API(UnityPluginLoad);
     LOAD_API(UnityPluginUnload);
     LOAD_API(SetStreamTextureFromUnity);
@@ -733,6 +810,71 @@ void pluginEndToEndD3D12Test(const fs::path& dllPath, const fs::path& dir, const
         verifyFlippedRgba(pixels.data(), 1440, 1440, static_cast<int>(pitch));
     }
 
+    pStopStream();
+    // Release larger RGBA upload buffers so 1440 NV12 must grow the 1280 allocation.
+    pUnityPluginUnload();
+    pUnityPluginLoad(&unityInterfaces);
+    CHECK(pSetStreamOutputFormat(INSTA360_FMT_NV12) == 0 && pGetStreamOutputFormat() == INSTA360_FMT_NV12);
+    ComPtr<ID3D12Resource> yTex[2], uvTex[2];
+    for (int w : {1280, 1440})
+    {
+        CHECK(pStartTestStream(INSTA360_CODEC_H264, INSTA360_HW_AUTO) == 0);
+        CHECK(pSetStreamOutputFormat(INSTA360_FMT_RGBA) == -1);
+        auto pushAndRender = [&] {
+            for (const auto& pkt : (w == 1280 ? clip1280 : clip1440))
+            {
+                for (int s = 0; s < 2; ++s)
+                    CHECK(pPushTestVideoPacket(s, pkt.data(), static_cast<int>(pkt.size()), ts) == 0);
+                ts += 40;
+            }
+            for (int s = 0; s < 2; ++s)
+            {
+                Insta360StreamStats st{};
+                for (int attempt = 0; attempt < 500; ++attempt)
+                {
+                    CHECK(pGetStreamStats(s, &st) == 0);
+                    if (st.queuedFrames > 0) break;
+                    Sleep(10);
+                }
+                CHECK(st.queuedFrames > 0);
+            }
+            renderEvent(1);
+        };
+        if (w == 1280)
+        {
+            for (int s = 0; s < 2; ++s)
+                pSetStreamTextureFromUnity(s, tex1280[s].Get(), w, w);
+            pushAndRender();
+            for (int s = 0; s < 2; ++s)
+            {
+                Insta360StreamStats st{};
+                CHECK(pGetStreamStats(s, &st) == 0 && st.framesRendered == 0);
+            }
+        }
+        for (int s = 0; s < 2; ++s)
+        {
+            yTex[s] = MockUnityD3D12::CreateGpuTextureWithFormat(w, w, DXGI_FORMAT_R8_UNORM);
+            uvTex[s] = MockUnityD3D12::CreateGpuTextureWithFormat(w/2, w/2, DXGI_FORMAT_R8G8_UNORM);
+            pSetStreamNV12TexturesFromUnity(s, yTex[s].Get(), uvTex[s].Get(), w, w);
+        }
+        pushAndRender();
+        for (int s = 0; s < 2; ++s)
+        {
+            Insta360StreamStats st{};
+            CHECK(pGetStreamStats(s, &st) == 0 && st.framesRendered >= 1);
+            int cs = -1, full = -1;
+            CHECK(pGetStreamColorInfo(s, &cs, &full) == 0 && cs == INSTA360_CS_BT709 && full == 0);
+            UINT yp = 0, uvp = 0;
+            auto y = MockUnityD3D12::ReadbackTextureWithFormat(yTex[s].Get(), w, w, 1, yp);
+            auto uv = MockUnityD3D12::ReadbackTextureWithFormat(uvTex[s].Get(), w/2, w/2, 2, uvp);
+            CHECK(yp == (w == 1280 ? 1280 : 1536) && uvp == yp);
+            verifyUnflippedNv12(y.data(), yp, uv.data(), uvp, w, w, cs, full);
+        }
+        pStopStream();
+    }
+    CHECK(pSetStreamOutputFormat(INSTA360_FMT_RGBA) == 0);
+    CHECK(pStartTestStream(INSTA360_CODEC_H264, INSTA360_HW_AUTO) == 0);
+
     // 4. Verify UnityPluginUnload tears down active stream cleanly without explicit StopStream()
     pSetStreamTextureFromUnity(0, nullptr, 0, 0);
     pSetStreamTextureFromUnity(1, nullptr, 0, 0);
@@ -784,6 +926,14 @@ int main(int argc, char** argv)
             decodeClip(hevc1280, 1280, INSTA360_CODEC_H265, INSTA360_HW_AUTO);
             for (auto b : { INSTA360_HW_SOFTWARE, INSTA360_HW_D3D11VA, INSTA360_HW_D3D12VA })
                 decodeClip(avc1280, 1280, INSTA360_CODEC_H264, b);
+        });
+        runSuite("NV12 decode, color metadata and shader math equivalence", [&] {
+            for (auto backend : {INSTA360_HW_AUTO, INSTA360_HW_D3D12VA, INSTA360_HW_D3D11VA, INSTA360_HW_SOFTWARE})
+                decodeFormat(avc1280, 1280, INSTA360_CODEC_H264, backend);
+            decodeFormat(hevc1280, 1280, INSTA360_CODEC_H265, INSTA360_HW_AUTO);
+            auto rgba = decodeFormat(avc1440, 1440, INSTA360_CODEC_H264, INSTA360_HW_AUTO, INSTA360_FMT_RGBA);
+            auto nv12 = decodeFormat(avc1440, 1440, INSTA360_CODEC_H264, INSTA360_HW_AUTO);
+            std::cout << "[TIMING] 1440 decode+publish RGBA " << rgba << " ms, NV12 " << nv12 << " ms" << std::endl;
         });
         runSuite("Pre-IDR AVERROR_INVALIDDATA preserves HW backend", [&] {
             preIdrInvalidDataDoesNotDemoteHwTest(avc1280);

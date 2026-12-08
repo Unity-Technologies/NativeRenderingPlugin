@@ -1,10 +1,10 @@
 # Insta360StreamPlugin
 
-Stream dual-fisheye video from an Insta360 camera into Unity on Windows. The sample scene uses a sphere with front and back RGBA textures.
+Stream dual-fisheye video from an Insta360 camera into Unity on Windows. The sample scene uses a sphere with front and back stream textures.
 
 ## Pipeline
 
-Native workers decode H.264/H.265 and convert frames to RGBA for bounded per-stream queues. Auto mode tries CUDA, D3D12VA, D3D11VA, then software. At frame end, a Unity render-thread callback uploads frames on Direct3D 11 or 12. The C# component registers textures and replaces them when the decoded dimensions change.
+Native workers decode H.264/H.265 and enqueue frames in bounded per-stream queues. Auto mode tries CUDA, D3D12VA, D3D11VA, then software. At frame end, a Unity render-thread callback uploads frames on Direct3D 11 or 12. The C# component registers textures and replaces them when the decoded dimensions change.
 
 ## Build and run
 
@@ -15,7 +15,9 @@ Native workers decode H.264/H.265 and convert frames to RGBA for bounded per-str
 
 ## Roadmap
 
-P0–P1 implement the native decode, queue and render-thread upload pipeline. Hardware decoding still transfers frames through CPU memory. P2 targets NV12 conversion in a shader. P3 targets zero-copy decoder/graphics interop.
+The default NV12 output uploads full-resolution R8 luma and half-resolution RG16 interleaved UV. Hardware NV12 and software YUV420P decoding bypass `sws_scale`. `FishEyeSkybox.shader` flips the image vertically and converts it to RGB using the reported BT.709, BT.601 or BT.2020 matrix and limited or full range. Select RGBA under Output Format for the legacy path.
+
+Hardware frames still pass through CPU memory. Zero-copy GPU interop for CUDA/D3D12VA is next.
 
 ## Licenses
 
