@@ -1,62 +1,22 @@
 # Insta360StreamPlugin
 
-This is a C++ native plugin that uses the live stream feature of Insta360 cameras to display 360 video in Unity in real-time. It's fast and stable, using hardware acceleration (CUDA, NPP). (Based on DX12)
+Stream dual-fisheye video from an Insta360 camera into Unity on Windows. The sample scene uses a sphere with front and back RGBA textures.
 
-Tested with Insta360 X3.
+## Pipeline
 
-## How it Works
+Native workers decode H.264/H.265 and convert frames to RGBA for bounded per-stream queues. Auto mode tries CUDA, D3D12VA, D3D11VA, then software. At frame end, a Unity render-thread callback uploads frames on Direct3D 11 or 12. The C# component registers textures and replaces them when the decoded dimensions change.
 
-1.  **Camera Thread (Native)**: Receives the H.264 stream from the Insta360 camera, decodes it on the GPU, and converts the color space (NV12 → BGR).
-2.  **Data Queue**: Temporarily stores the processed video frames.
-3.  **Unity Render Thread**: Pulls frames from the queue and prepares them for the Unity texture (BGR → RGBA).
-4.  **Texture Update (C#)**: Uploads the image data from CPU to GPU memory using `LoadRawTextureData` to directly update the Unity texture.
+## Build and run
 
-## Prerequisites
+1. Install Visual Studio 2022 with C++ support and restore the project's Direct3D 12 NuGet package.
+2. Place Insta360 Camera SDK 2.2.4 in `PluginSource/third_party/CameraSDK` and FFmpeg 8.1 LGPL shared in `PluginSource/third_party/ffmpeg`, or set `INSTA360_SDK_DIR` and `FFMPEG_DIR` to the corresponding roots. Building requires neither CUDA Toolkit nor NPP.
+3. Build the native Visual Studio solution for x64. Run `PluginSource/scripts/deploy_plugins.ps1` to deploy the plugin and runtime libraries, including CameraSDK.dll and FFmpeg's avcodec-62.dll, avutil-60.dll and swscale-9.dll. The native test harness uses `PluginSource/CMakeLists.txt`.
+4. Open UnityProject and its sample scene. Assign the dual-fisheye material to the sphere renderer and the component's Skybox Material field. Choose the decoder backend, resolution and bitrate in the Inspector. Enable Video Save to record. An empty recording path uses Unity's persistent data directory.
 
-⚠️ **Important**: You must download and install the following libraries yourself, then configure the paths in the Visual Studio project.
+## Roadmap
 
-* Insta360 C++ Camera SDK
-* FFmpeg (built with CUDA and NPP support)
-* NVIDIA CUDA Toolkit
+P0–P1 implement the native decode, queue and render-thread upload pipeline. Hardware decoding still transfers frames through CPU memory. P2 targets NV12 conversion in a shader. P3 targets zero-copy decoder/graphics interop.
 
-## Build
+## Licenses
 
-1.  Clone this repository.
-2.  Install all the prerequisites listed above.
-3.  Open the `.sln` file in Visual Studio and configure the following paths in the project properties:
-    * **Include Directories**: `C/C++ -> General -> Additional Include Directories`
-    * **Library Directories**: `Linker -> General -> Additional Library Directories`
-4.  Build the project to create the `RenderingPlugin.dll` file.
-
-## Usage in Unity
-
-1.  Copy the built `RenderingPlugin.dll` file into your Unity project's `Assets/Plugins/x86_64` folder.
-```markdown
-Plugins/
-├── RenderingPlugin.dll
-├── CameraSDK.dll
-├── avcodec-61.dll
-├── avdevice-61.dll
-├── avfilter-10.dll
-├── avformat-61.dll
-├── avutil-59.dll
-├── postproc-58.dll
-├── swresample-5.dll
-└── swscale-8.dll
-```
-2.  Create an empty GameObject in the Scene and add the provided `insta360.cs` script to it.
-3.  In the Inspector window, link the following components:
-    * **Sphere**: The Sphere model object the video will be mapped onto.
-    * **Skybox Material**: The Skybox material that will use the dual fisheye video textures.
-
-## Future Work
-
-The current process copies the decoded frame data from GPU memory to the CPU, only to upload it back to the GPU for the texture update. This GPU → CPU → GPU roundtrip is inefficient.
-
-The primary goal for future development is to implement cuda-d3d12 interoperability. This will allow the decoded GPU resource from CUDA to be shared directly with the Direct3D 12 rendering context. This will eliminate the unnecessary memory copy, significantly improving performance and reducing latency.
-
-## License
-
-* The primary license for this project is **MIT**.
-* However, since it's based on an official Unity example, it can **only be used with Unity** (per the Unity Companion License).
-* You must also comply with the licenses for the **Insta360 SDK** and **FFmpeg**.
+Project code uses MIT. Unity sample code is subject to the Unity Companion License. The Insta360 SDK has separate terms. The specified FFmpeg shared build uses LGPL. Preserve its notices and comply with its redistribution terms when shipping the DLLs.

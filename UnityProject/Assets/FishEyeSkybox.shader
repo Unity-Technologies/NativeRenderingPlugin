@@ -9,6 +9,7 @@ Shader "Unlit/FishEyeSkybox"
         _Opacity("Opacity", Range(0,1)) = 1.0
         [Toggle]_Grayscale("Use Grayscale", Float) = 0
 
+        [Toggle]_UseDistanceDesaturation("Use Distance Desaturation", Float) = 0
         // 👇 카메라 위치 및 기준점 위치를 외부에서 설정 가능하도록
         _CameraWorldPos("Camera World Position", Vector) = (0,0,0,0)
         _OriginWorldPos("Origin World Position", Vector) = (0,0,0,0)
@@ -33,6 +34,7 @@ Shader "Unlit/FishEyeSkybox"
             float _Scale;
             float _Opacity;
             float _Grayscale;
+            float _UseDistanceDesaturation;
 
             float4 _CameraWorldPos;
             float4 _OriginWorldPos;
@@ -51,9 +53,8 @@ Shader "Unlit/FishEyeSkybox"
             v2f vert (appdata v)
             {
                 v2f o;
-                float4 worldPos = mul(unity_ObjectToWorld, v.vertex);
                 o.pos = UnityObjectToClipPos(v.vertex);
-                o.worldDir = normalize(worldPos.xyz);
+                o.worldDir = normalize(v.vertex.xyz);
                 return o;
             }
 
@@ -62,12 +63,12 @@ Shader "Unlit/FishEyeSkybox"
                 float3 dir = normalize(i.worldDir);
                 float halfFOV = radians(_FOV) * 0.5;
 
-                float frontTheta = acos(dot(dir, float3(0, 0, 1)));
+                float frontTheta = acos(clamp(dot(dir, float3(0, 0, 1)), -1.0, 1.0));
                 float frontR = frontTheta / halfFOV;
                 float frontPhi = atan2(dir.y, dir.x);
                 float2 fishUV_front = float2(0.5, 0.5) + _Scale * float2(cos(frontPhi), sin(frontPhi)) * (frontR * 0.5);
 
-                float backTheta = acos(dot(dir, float3(0, 0, -1)));
+                float backTheta = acos(clamp(dot(dir, float3(0, 0, -1)), -1.0, 1.0));
                 float backR = backTheta / halfFOV;
                 float backPhi = atan2(dir.y, dir.x) + 3.14159265;
                 float2 fishUV_back = float2(0.5, 0.5) + _Scale * float2(cos(backPhi), sin(backPhi)) * (backR * 0.5);
@@ -88,12 +89,15 @@ Shader "Unlit/FishEyeSkybox"
                 }
 
                 // 👉 카메라-원점 거리 기반 채도 보정
-                float3 camToOrigin = _CameraWorldPos.xyz - _OriginWorldPos.xyz;
-                float dist = length(camToOrigin);
-                float saturation = saturate(1.0 - dist * 0.1); // 거리 10 이상이면 거의 무채색
+                if (_UseDistanceDesaturation > 0.5)
+                {
+                    float3 camToOrigin = _CameraWorldPos.xyz - _OriginWorldPos.xyz;
+                    float dist = length(camToOrigin);
+                    float saturation = saturate(1.0 - dist * 0.1); // 거리 10 이상이면 거의 무채색
 
-                frontColor.rgb = lerp(dot(frontColor.rgb, float3(0.299, 0.587, 0.114)).xxx, frontColor.rgb, saturation);
-                backColor.rgb = lerp(dot(backColor.rgb, float3(0.299, 0.587, 0.114)).xxx, backColor.rgb, saturation);
+                    frontColor.rgb = lerp(dot(frontColor.rgb, float3(0.299, 0.587, 0.114)).xxx, frontColor.rgb, saturation);
+                    backColor.rgb = lerp(dot(backColor.rgb, float3(0.299, 0.587, 0.114)).xxx, backColor.rgb, saturation);
+                }
 
                 if (validFront && !validBack)
                     return frontColor * _Opacity;

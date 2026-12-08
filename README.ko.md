@@ -1,62 +1,22 @@
 # Insta360StreamPlugin
 
-Insta360 카메라의 라이브 스트림 기능을 이용해서 Unity에서 360 비디오를 실시간으로 보여주는 C++ 네이티브 플러그인입니다. 하드웨어 가속(CUDA, NPP)을 이용해 빠르고 안정적으로 동작합니다. (DX12 기반)
+Windows용 Unity에서 Insta360 카메라의 듀얼 어안 영상을 실시간으로 표시합니다. 예제 씬은 구체에 전방·후방 RGBA 텍스처를 입힙니다.
 
-Insta360 X3로 테스트 되었습니다.
+## 영상 처리
 
-## 동작 원리
+네이티브 디코더가 H.264/H.265 영상을 RGBA로 변환해 용량이 제한된 스트림별 큐에 넣습니다. 자동 모드는 CUDA → D3D12VA → D3D11VA → 소프트웨어 순으로 디코더를 선택합니다. 매 프레임 끝에 Unity 렌더 스레드가 Direct3D 11 또는 12로 텍스처를 갱신합니다. C# 컴포넌트는 텍스처를 등록하고 디코딩 해상도가 바뀌면 해당 텍스처를 교체합니다.
 
-1.  **카메라 스레드 (네이티브)**: Insta360 카메라에서 H.264 스트림을 받아 GPU에서 디코딩하고, 색상을 변환합니다 (NV12 → BGR).
-2.  **데이터 큐**: 처리된 영상 프레임을 잠시 저장합니다.
-3.  **Unity 렌더 스레드**: 큐에서 프레임을 가져와 Unity 텍스처에 그려줍니다 (BGR → RGBA).
-4.  **텍스처 업데이트 (C\#)**: `LoadRawTextureData`를 사용해 CPU에서 GPU 메모리로 이미지 데이터를 업로드하여 Unity 텍스처를 직접 업데이트합니다.
+## 빌드 및 실행
 
-## 준비물
+1. Visual Studio 2022의 C++ 개발 도구를 설치하고 프로젝트의 Direct3D 12 NuGet 패키지를 복원합니다.
+2. Insta360 Camera SDK 2.2.4는 `PluginSource/third_party/CameraSDK`에, FFmpeg 8.1 LGPL 공유 라이브러리는 `PluginSource/third_party/ffmpeg`에 넣습니다. 다른 위치를 쓰려면 `INSTA360_SDK_DIR`와 `FFMPEG_DIR`를 각 루트 디렉터리로 지정합니다. 빌드에 CUDA Toolkit과 NPP는 필요하지 않습니다.
+3. 네이티브 Visual Studio 솔루션을 x64로 빌드한 뒤 `PluginSource/scripts/deploy_plugins.ps1`를 실행해 플러그인과 런타임 DLL을 배치합니다. CameraSDK.dll과 FFmpeg의 avcodec-62.dll, avutil-60.dll, swscale-9.dll이 필요합니다. 네이티브 테스트 프로젝트는 `PluginSource/CMakeLists.txt`로 구성합니다.
+4. UnityProject의 예제 씬을 엽니다. 구체의 렌더러와 컴포넌트의 Skybox Material에 듀얼 어안 머티리얼을 연결합니다. 인스펙터에서 디코더, 해상도, 비트레이트를 선택합니다. 녹화하려면 Enable Video Save를 켭니다. 경로를 비워 두면 Unity의 영구 데이터 디렉터리에 저장합니다.
 
-⚠️ **중요**: 아래 라이브러리들은 직접 다운로드해서 설치하고, Visual Studio 프로젝트에 경로를 설정해야 합니다.
+## 개발 계획
 
-  * Insta360 C++ Camera SDK
-  * FFmpeg (CUDA, NPP 지원 빌드)
-  * NVIDIA CUDA Toolkit 11.8
-
-## 빌드하기
-
-1.  이 저장소를 복제(clone)합니다.
-2.  위에 명시된 준비물들을 모두 설치합니다.
-3.  Visual Studio에서 `.sln` 파일을 열고, 프로젝트 속성에서 아래 경로들을 설정합니다.
-      * **Include 경로**: `C/C++ -> 일반 -> 추가 포함 디렉터리`
-      * **Library 경로**: `링커 -> 일반 -> 추가 라이브러리 디렉터리`
-4.  프로젝트를 빌드하여 `RenderingPlugin.dll` 파일을 만듭니다.
-
-## Unity에서 사용하기
-
-1.  만들어진 `RenderingPlugin.dll` 파일을 Unity 프로젝트의 `Assets/Plugins/x86_64` 폴더에 넣습니다.
-```markdown
-Plugins/
-├── RenderingPlugin.dll
-├── CameraSDK.dll
-├── avcodec-61.dll
-├── avdevice-61.dll
-├── avfilter-10.dll
-├── avformat-61.dll
-├── avutil-59.dll
-├── postproc-58.dll
-├── swresample-5.dll
-└── swscale-8.dll
-```
-2.  씬(Scene)에 빈 게임 오브젝트를 하나 만들고, 제공된 `insta360.cs` 스크립트를 추가합니다.
-3.  인스펙터(Inspector) 창에서 아래 항목들을 연결해 줍니다.
-      * **Sphere**: 영상이 씌워질 구(Sphere) 모델 오브젝트
-      * **Skybox Material**: 듀얼 피시아이 영상을 적용할 스카이박스 머티리얼
-
-## 향후 과제
-
-현재 처리 과정은 디코딩된 프레임 데이터를 GPU 메모리에서 CPU로 복사한 뒤, 텍스처 업데이트를 위해 다시 GPU로 업로드하는 방식을 사용합니다. 이러한 GPU → CPU → GPU 왕복 과정은 비효율적입니다.
-
-향후 개발의 주요 목표는 cuda-d3d12 interoperability 를 구현하는 것입니다. 이를 통해 CUDA에서 디코딩된 GPU 리소스를 Direct3D 12 렌더링 컨텍스트와 직접 공유할 수 있게 됩니다. 불필요한 메모리 복사 과정을 생략하여 성능을 크게 향상시키고 지연 시간(latency)을 줄일 수 있습니다.
+P0~P1에서 네이티브 디코딩, 프레임 큐, 렌더 스레드 업로드를 구현했습니다. 하드웨어 디코딩 시에도 프레임은 CPU 메모리를 거칩니다. P2에서는 셰이더에서 NV12를 변환하고 P3에서는 디코더와 그래픽스 API 간 제로카피 연동을 구현할 계획입니다.
 
 ## 라이선스
 
-  * 이 프로젝트의 기본 라이선스는 **MIT**입니다.
-  * 단, Unity 공식 예제를 기반으로 했으므로 **Unity에서만 사용**할 수 있습니다 (Unity Companion License).
-  * 또한, **Insta360 SDK**와 **FFmpeg**의 라이선스도 준수해야 합니다.
+프로젝트 코드는 MIT 라이선스를 따릅니다. Unity 예제 코드는 Unity Companion License를, Insta360 SDK는 별도 이용 조건을 따릅니다. 지정한 FFmpeg 공유 빌드는 LGPL을 따릅니다. DLL 배포 시 라이선스 고지를 유지하고 해당 재배포 조건을 준수하세요.

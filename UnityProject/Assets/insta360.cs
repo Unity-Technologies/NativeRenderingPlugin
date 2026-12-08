@@ -1,368 +1,136 @@
-using UnityEngine;
 using System;
 using System.Collections;
 using System.Runtime.InteropServices;
+using UnityEngine;
 using UnityEngine.Rendering;
-using System.Diagnostics.CodeAnalysis;
 
 public class insta360 : MonoBehaviour
 {
-    // 플러그인 함수 선언
-#if (PLATFORM_IOS || PLATFORM_TVOS || PLATFORM_BRATWURST || PLATFORM_SWITCH) && !UNITY_EDITOR
-    [DllImport("__Internal")]
-#else
-    [DllImport("RenderingPlugin")]
-#endif
-    private static extern void SetTimeFromUnity(float t);
-
-#if (PLATFORM_IOS || PLATFORM_TVOS || PLATFORM_BRATWURST || PLATFORM_SWITCH) && !UNITY_EDITOR
-    [DllImport("__Internal")]
-#else
-    [DllImport("RenderingPlugin")]
-#endif
-    private static extern IntPtr GetRenderEventFunc();
-
-#if PLATFORM_SWITCH && !UNITY_EDITOR
-    [DllImport("__Internal")]
-    private static extern void RegisterPlugin();
-#endif
-
-#if (UNITY_EDITOR_WIN || UNITY_STANDALONE_WIN || UNITY_WSA || UNITY_WSA_10_0)
-    [DllImport("RenderingPlugin")]
-    private static extern void StartStream();
-
-    [DllImport("RenderingPlugin")]
-    private static extern void StopStream();
-
-    [DllImport("RenderingPlugin")]
-    private static extern void SetVideoFilePath(string path);
-
-    [DllImport("RenderingPlugin")]
-    private static extern void StopSaveVideo();
-
-    [DllImport("RenderingPlugin")]
-    private static extern bool GetNextRawVideoPacket(int streamIndex, out IntPtr dataPtr, out int size);
-
-    [DllImport("RenderingPlugin")]
-    private static extern void FreeRawVideoPacket(IntPtr dataPtr);
-
-    [DllImport("RenderingPlugin")]
-    private static extern int GetDecodedPacket(byte[] inData, int inSize, int streamIndex, out IntPtr outData,
-        out int outSize);
-
-    [DllImport("RenderingPlugin")]
-    private static extern int InitFfmpegDecoder();
-    
+    public enum HwBackend { Auto, CUDA, D3D12VA, D3D11VA, Software }
     [SerializeField] private int width = 1280;
     [SerializeField] private int height = 1280;
     [SerializeField] private string videoFilePath;
-    
-    // 성능 최적화를 위한 설정
-    [SerializeField] private int textureUpdateInterval = 1;
-    private int frameCounter = 0;
-    
-    // 메모리 모니터링 설정
-    [SerializeField] private float maxRuntimeMinutes = 60f;
-    private const float MEMORY_CHECK_INTERVAL = 10f;
-    private const float MAX_MEMORY_THRESHOLD = 1024f; // MB 단위
-
     public GameObject sphere;
     public Material skyboxMaterial;
-    
-    private Texture2D frontTexture;
-    private Texture2D backTexture;
-    
-    // 코루틴 참조
-    private Coroutine pluginUpdateCoroutine;
-#else
-    private void SetRenderTexture(IntPtr rb) { }
-#endif
+    [SerializeField] private HwBackend preferredBackend = HwBackend.Auto;
+    [SerializeField] private int videoResolution = 10;
+    [SerializeField, Range(1, 2047)] private int videoBitrateMbps = 80;
+    [SerializeField] private bool enableVideoSave = false;
 
-    private void Awake()
+#if UNITY_EDITOR_WIN || (UNITY_STANDALONE_WIN && !UNITY_EDITOR)
+    [StructLayout(LayoutKind.Sequential)]
+    public struct StreamStats
     {
-        SetStreamTexture();
+        public ulong packetsReceived, framesDecoded, framesRendered, framesDropped, packetsDropped;
+        public int width, height, activeBackend, queuedFrames;
     }
 
-    IEnumerator Start()
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void LogCallback(int level, [MarshalAs(UnmanagedType.LPStr)] string message);
+    private static readonly LogCallback NativeLog = Log;
+    [AOT.MonoPInvokeCallback(typeof(LogCallback))]
+    private static void Log(int level, string message)
     {
-#if PLATFORM_SWITCH && !UNITY_EDITOR
-        RegisterPlugin();
-#endif
-        // ffmpeg 디코더 초기화
-        InitFfmpegDecoder();
-        StartStream();
-        videoFilePath = Application.dataPath + "/";
-        SetVideoFilePath(videoFilePath);
-        
-        // 런타임 제한 및 메모리 모니터링 코루틴 시작
-        StartCoroutine(MonitorRuntime());
-        StartCoroutine(MonitorMemoryUsage());
-        
-        pluginUpdateCoroutine = StartCoroutine(CallPluginAtEndOfFrames());
-        yield return null;
+        if (level >= 3) Debug.LogError(message);
+        else if (level == 2) Debug.LogWarning(message);
+        else Debug.Log(message);
     }
-    
+
+    [DllImport("RenderingPlugin")] private static extern IntPtr GetRenderEventFunc();
+    [DllImport("RenderingPlugin")] private static extern void SetStreamTextureFromUnity(int streamIndex, IntPtr textureHandle, int w, int h);
+    [DllImport("RenderingPlugin")] private static extern int StartStream();
+    [DllImport("RenderingPlugin")] private static extern int StartStreamWithConfig(int videoResolution, int videoBitrate, int enableAudio, int usingLrv, int preferredBackend);
+    [DllImport("RenderingPlugin")] private static extern void StopStream();
+    [DllImport("RenderingPlugin")] private static extern int GetStreamState();
+    [DllImport("RenderingPlugin")] private static extern int GetStreamResolution(int streamIndex, out int width, out int height);
+    [DllImport("RenderingPlugin")] private static extern int GetActiveDecoderBackend(int streamIndex);
+    [DllImport("RenderingPlugin")] private static extern int GetStreamStats(int streamIndex, out StreamStats stats);
+    [DllImport("RenderingPlugin")] private static extern void SetLogCallback(LogCallback callback);
+    [DllImport("RenderingPlugin")] private static extern void SetVideoFilePath([MarshalAs(UnmanagedType.LPStr)] string path);
+    [DllImport("RenderingPlugin")] private static extern void StartSaveVideo();
+    [DllImport("RenderingPlugin")] private static extern void StopSaveVideo();
+
+    private Texture2D frontTexture, backTexture;
+    private bool isCleanedUp = true;
+
+    private void Start()
+    {
+        SetLogCallback(NativeLog);
+        isCleanedUp = false;
+        SetTexture(0, ref frontTexture, width, height);
+        SetTexture(1, ref backTexture, width, height);
+        SetVideoFilePath(string.IsNullOrEmpty(videoFilePath) ? Application.persistentDataPath + "/" : videoFilePath);
+        if (StartStreamWithConfig(videoResolution, checked(videoBitrateMbps * 1024 * 1024), 0, 0, (int)preferredBackend) != 0)
+        {
+            Debug.LogError("Insta360 stream failed to start.");
+            CleanupOnExit();
+            return;
+        }
+        if (enableVideoSave) StartSaveVideo();
+        StartCoroutine(CallPluginAtEndOfFrames());
+    }
+
+    private void SetTexture(int index, ref Texture2D texture, int w, int h)
+    {
+        w = Mathf.Max(1, w);
+        h = Mathf.Max(1, h);
+        var previous = texture;
+        texture = new Texture2D(w, h, TextureFormat.RGBA32, false)
+        {
+            filterMode = FilterMode.Bilinear,
+            wrapMode = TextureWrapMode.Clamp
+        };
+        texture.Apply(false, false);
+        if (skyboxMaterial) skyboxMaterial.SetTexture(index == 0 ? "_FrontTex" : "_BackTex", texture);
+        SetStreamTextureFromUnity(index, texture.GetNativeTexturePtr(), w, h);
+        if (previous) Destroy(previous);
+    }
+
     private void Update()
     {
-        frameCounter++;
-        
-        // 프레임 간격에 따라 텍스처 업데이트 제한
-        if (frameCounter % textureUpdateInterval != 0)
-            return;
-            
-        // 한 프레임당 처리할 최대 패킷 수 제한
-        int packetProcessed = 0;
-        const int MAX_PACKETS_PER_FRAME = 4;
-        
-        for (int streamIndex = 0; streamIndex < 2; streamIndex++)
-        {
-            while (packetProcessed < MAX_PACKETS_PER_FRAME && GetNextRawVideoPacket(streamIndex, out IntPtr ptr, out int size))
-            {
-                try
-                {
-                    if (ptr == IntPtr.Zero || size <= 0)
-                    {
-                        Debug.LogWarning("Invalid video packet received");
-                        continue;
-                    }
-                    
-                    byte[] raw = new byte[size];
-                    Marshal.Copy(ptr, raw, 0, size);
-                    FreeRawVideoPacket(ptr);
-                    packetProcessed++;
-
-                    if (streamIndex == 0)
-                    {
-                        DecodeRawPacket(raw, size, streamIndex, frontTexture);
-                    }
-                    else if (streamIndex == 1)
-                    {
-                        DecodeRawPacket(raw, size, streamIndex, backTexture);
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Debug.LogError($"Error processing video packet: {ex.Message}");
-                    if (ptr != IntPtr.Zero)
-                        FreeRawVideoPacket(ptr);
-                }
-            }
-        }
-    }
-    
-    // 런타임 제한 모니터링
-    private IEnumerator MonitorRuntime()
-    {
-        float startTime = Time.time;
-        
-        while (true)
-        {
-            // 최대 실행 시간을 초과하면 리소스 정리 및 재시작
-            if ((Time.time - startTime) > maxRuntimeMinutes * 60f)
-            {
-                Debug.Log("Maximum runtime reached. Cleaning up resources and restarting stream...");
-                CleanupResources();
-                RestartStream();
-                startTime = Time.time; // 타이머 재설정
-            }
-            
-            yield return new WaitForSeconds(30f); // 30초마다 체크
-        }
-    }
-    
-    // 메모리 사용량 모니터링
-    private IEnumerator MonitorMemoryUsage()
-    {
-        while (true)
-        {
-            // 현재 사용 중인 메모리 확인 (MB 단위)
-            float memoryUsage = (float)System.GC.GetTotalMemory(false) / (1024f * 1024f);
-            
-            // 메모리 사용량이 임계값을 초과하면 정리
-            if (memoryUsage > MAX_MEMORY_THRESHOLD)
-            {
-                Debug.LogWarning($"High memory usage detected: {memoryUsage:F2}MB. Cleaning up resources...");
-                System.GC.Collect();
-                yield return new WaitForSeconds(0.5f);
-                
-                // 정리 후에도 여전히 메모리가 높으면 스트림 재시작
-                memoryUsage = (float)System.GC.GetTotalMemory(true) / (1024f * 1024f);
-                if (memoryUsage > MAX_MEMORY_THRESHOLD * 0.8f)
-                {
-                    Debug.LogWarning("Memory still high after collection. Restarting stream...");
-                    RestartStream();
-                }
-            }
-            
-            yield return new WaitForSeconds(MEMORY_CHECK_INTERVAL);
-        }
-    }
-    
-    // 스트림 재시작 함수
-    private void RestartStream()
-    {
-        StopStream();
-        StartCoroutine(DelayedRestart());
-    }
-    
-    private IEnumerator DelayedRestart()
-    {
-        yield return new WaitForSeconds(1f);
-        System.GC.Collect();
-        yield return new WaitForSeconds(1f);
-        StartStream();
-    }
-    
-    // 리소스 정리 함수
-    private void CleanupResources()
-    {
-        System.GC.Collect();
-        System.GC.WaitForPendingFinalizers();
-        System.GC.Collect();
+        if (isCleanedUp) return;
+        Resize(0, ref frontTexture);
+        Resize(1, ref backTexture);
     }
 
-    void OnDisable()
+    private void Resize(int index, ref Texture2D texture)
     {
-        CleanupOnExit();
+        if (GetStreamResolution(index, out int w, out int h) != 0 || w <= 0 || h <= 0 ||
+            (texture.width == w && texture.height == h)) return;
+        SetTexture(index, ref texture, w, h);
+        Debug.Log($"Insta360 stream {index}: {w}x{h}, {(HwBackend)GetActiveDecoderBackend(index)}");
     }
-    
-    void OnApplicationQuit()
-    {
-        CleanupOnExit();
-    }
-    
-    void OnDestroy()
-    {
-        CleanupOnExit();
-    }
-    
-    // 종료 시 모든 리소스 정리
-    private void CleanupOnExit()
-    {
-        if (pluginUpdateCoroutine != null)
-        {
-            StopCoroutine(pluginUpdateCoroutine);
-            pluginUpdateCoroutine = null;
-        }
-        
-        StopAllCoroutines();
-        StopStream();
-        StopSaveVideo();
-        
-        // 가비지 컬렉션 강제 실행
-        System.GC.Collect();
-        System.GC.WaitForPendingFinalizers();
-        System.GC.Collect();
-    }
-
-    private void OnPreCull()
-    {
-        GL.IssuePluginEvent(GetRenderEventFunc(), 0);
-    }
-
-    void SetStreamTexture()
-    {
-        // 이전 텍스처가 있으면 정리
-        if (frontTexture != null)
-        {
-            Destroy(frontTexture);
-        }
-        if (backTexture != null)
-        {
-            Destroy(backTexture);
-        }
-        
-        frontTexture = new Texture2D(width, height, TextureFormat.RGBA32, false)
-        {
-            filterMode = FilterMode.Point
-        };
-        frontTexture.Apply();
-
-        backTexture = new Texture2D(width, height, TextureFormat.RGBA32, false)
-        {
-            filterMode = FilterMode.Point
-        };
-        backTexture.Apply();
-
-        skyboxMaterial.SetTexture("_FrontTex", frontTexture);
-        skyboxMaterial.SetTexture("_BackTex", backTexture);
-    }
-
-    int updateTimeCounter = 0;
 
     private IEnumerator CallPluginAtEndOfFrames()
     {
-        float startTime = Time.time;
-        
+        var api = SystemInfo.graphicsDeviceType;
+        if (api != GraphicsDeviceType.Direct3D12 && api != GraphicsDeviceType.Direct3D11) yield break;
+        var callback = GetRenderEventFunc();
+        var endOfFrame = new WaitForEndOfFrame();
         while (true)
         {
-            yield return new WaitForEndOfFrame();
-
-            // 애플리케이션이 백그라운드에 있을 때 처리 생략
-            if (!Application.isFocused)
-            {
-                yield return new WaitForSeconds(0.5f);
-                continue;
-            }
-
-            if (SystemInfo.graphicsDeviceType != GraphicsDeviceType.Direct3D12 &&
-                SystemInfo.graphicsDeviceType != GraphicsDeviceType.Switch)
-            {
-                ++updateTimeCounter;
-                SetTimeFromUnity((float)updateTimeCounter * 0.016f);
-            }
-
-            if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Direct3D12)
-            {
-                GL.IssuePluginEvent(GetRenderEventFunc(), 1);
-            }
-            
-            // 10분마다 updateTimeCounter 리셋
-            if (Time.time - startTime > 600f)
-            {
-                updateTimeCounter = 0;
-                startTime = Time.time;
-            }
+            yield return endOfFrame;
+            if (Application.isFocused || Application.runInBackground) GL.IssuePluginEvent(callback, 1);
         }
     }
 
-    public bool DecodeRawPacket(byte[] input, int inSize, int streamIndex, [NotNull] Texture2D resultTexture)
+    private void OnApplicationQuit() => CleanupOnExit();
+    private void OnDestroy() => CleanupOnExit();
+
+    private void CleanupOnExit()
     {
-        if (resultTexture == null)
-        {
-            Debug.LogError("[DecodeRawPacket] resultTexture is null!");
-            return false;
-        }
-
-        IntPtr outData = IntPtr.Zero;
-        
-        try
-        {
-            GetDecodedPacket(input, inSize, streamIndex, out outData, out int outputSize);
-
-            if (outputSize > 0 && outData != IntPtr.Zero)
-            {
-                byte[] decodedBytes = new byte[outputSize];
-                Marshal.Copy(outData, decodedBytes, 0, outputSize);
-                resultTexture.LoadRawTextureData(decodedBytes);
-                resultTexture.Apply(false);
-                return true;
-            }
-
-            return false;
-        }
-        catch (Exception ex)
-        {
-            Debug.LogError($"[DecodeRawPacket] Exception: {ex.Message}");
-            return false;
-        }
-        finally
-        {
-            // 중요: 할당된 메모리 해제
-            if (outData != IntPtr.Zero)
-            {
-                FreeRawVideoPacket(outData);
-            }
-        }
+        if (isCleanedUp) return;
+        isCleanedUp = true;
+        StopAllCoroutines();
+        SetStreamTextureFromUnity(0, IntPtr.Zero, 0, 0);
+        SetStreamTextureFromUnity(1, IntPtr.Zero, 0, 0);
+        StopSaveVideo();
+        StopStream();
+        SetLogCallback(null);
+        Destroy(frontTexture);
+        Destroy(backTexture);
     }
+#else
+    private void Start() => Debug.LogWarning("Insta360 streaming requires Windows.");
+#endif
 }
