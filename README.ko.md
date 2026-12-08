@@ -15,6 +15,12 @@ Windows Direct3D 12에서 NV12 출력과 Enable Zero Copy를 사용하면 자동
 3. 네이티브 Visual Studio 솔루션을 x64로 빌드한 뒤 `PluginSource/scripts/deploy_plugins.ps1`를 실행해 플러그인과 런타임 DLL을 배치합니다. CameraSDK.dll과 FFmpeg의 avcodec-62.dll, avutil-60.dll, swscale-9.dll이 필요합니다. 네이티브 테스트 프로젝트는 `PluginSource/CMakeLists.txt`로 구성합니다.
 4. UnityProject의 예제 씬을 엽니다. 구체의 렌더러와 컴포넌트의 Skybox Material에 듀얼 어안 머티리얼을 연결합니다. 인스펙터에서 디코더, 해상도, 비트레이트를 선택합니다. 녹화하려면 Enable Video Save를 켭니다. 경로를 비워 두면 Unity의 영구 데이터 디렉터리에 저장합니다.
 
+## RTX 3080 검증 결과
+
+RTX 3080(드라이버 621.01)과 FFmpeg 8.1 환경에서 `68ad2b1`의 Release x64 플러그인이 네이티브 테스트 7개를 모두 통과했습니다. H.264 1280×1280·1440×1440 및 HEVC 1920×1080에서 두 스트림을 CUDA/NVDEC로 디코딩했고, CPU 메모리를 거쳐 업로드한 NV12 픽셀이 GPU 리드백 결과와 일치했습니다. 이 조건에서는 D3D12VA 직접 복사에 필요한 별도 참조 텍스처 조건을 충족하지 않았습니다. Unity 6000.0.39f1도 RTX 3080에서 Direct3D 12를 초기화하고 배치 모드에서 스크립트 컴파일과 셰이더 임포트를 마쳤습니다.
+
+별도 CUDA–D3D12 실증 프로그램은 코덱마다 1920×1080 프레임 한 장을 검사했습니다. NVDEC 프레임의 Y·UV 평면을 GPU에서 공유 D3D12 R8·R8G8 텍스처로 직접 복사했습니다. 복사 후 리드백에서 코덱마다 Y 2,073,600바이트와 UV 1,036,800바이트가 모두 기준 프레임과 일치했습니다. CUDA–D3D12 전송은 별도 실증 단계입니다. 연속 프레임에서의 버퍼 재사용과 처리량, Unity Play Mode 렌더링, 실물 카메라 스트리밍은 아직 검증하지 않았습니다. 카메라 없이 진행한 플러그인 테스트에는 Camera SDK 1.1.0을 사용했습니다.
+
 ## 개발 계획
 
 기본 출력 형식인 NV12는 원본 해상도의 R8 밝기 텍스처와 가로·세로가 절반인 RG16 UV 텍스처를 업로드합니다. 하드웨어 NV12와 소프트웨어 YUV420P 디코딩 경로에서는 `sws_scale`을 호출하지 않습니다. `FishEyeSkybox.shader`가 영상을 상하 반전하고 프레임에 지정된 BT.709, BT.601 또는 BT.2020 행렬과 제한 범위 또는 전체 범위를 적용해 RGB로 변환합니다. 기존 경로를 사용하려면 Output Format에서 RGBA를 선택하세요.
