@@ -1,3 +1,5 @@
+﻿#include <new>
+#include <climits>
 #include "RenderAPI.h"
 #include "PlatformBase.h"
 
@@ -23,6 +25,7 @@ public:
 	virtual void DrawSimpleTriangles(const float worldMatrix[16], int triangleCount, const void* verticesFloat3Byte4);
 
 	virtual void* BeginModifyTexture(void* textureHandle, int textureWidth, int textureHeight, int* outRowPitch);
+	void AbortModifyTextureForStream(int, void*, void* dataPtr) override { delete[] static_cast<unsigned char*>(dataPtr); }
 	virtual void EndModifyTexture(void* textureHandle, int textureWidth, int textureHeight, int rowPitch, void* dataPtr);
 
 	virtual void* BeginModifyVertexBuffer(void* bufferHandle, size_t* outBufferSize);
@@ -245,9 +248,13 @@ void RenderAPI_D3D11::DrawSimpleTriangles(const float worldMatrix[16], int trian
 
 void* RenderAPI_D3D11::BeginModifyTexture(void* textureHandle, int textureWidth, int textureHeight, int* outRowPitch)
 {
-	const int rowPitch = textureWidth * 4;
+	if (!textureHandle || !outRowPitch || textureWidth <= 0 || textureHeight <= 0 || textureWidth > INT_MAX / 4) return nullptr;
+    D3D11_TEXTURE2D_DESC desc{};
+    static_cast<ID3D11Texture2D*>(textureHandle)->GetDesc(&desc);
+    if (desc.Width != UINT(textureWidth) || desc.Height != UINT(textureHeight)) return nullptr;
+    const int rowPitch = textureWidth * 4;
 	// Just allocate a system memory buffer here for simplicity
-	unsigned char* data = new unsigned char[rowPitch * textureHeight];
+	unsigned char* data = new (std::nothrow) unsigned char[size_t(rowPitch) * textureHeight];
 	*outRowPitch = rowPitch;
 	return data;
 }
@@ -256,7 +263,7 @@ void* RenderAPI_D3D11::BeginModifyTexture(void* textureHandle, int textureWidth,
 void RenderAPI_D3D11::EndModifyTexture(void* textureHandle, int textureWidth, int textureHeight, int rowPitch, void* dataPtr)
 {
 	ID3D11Texture2D* d3dtex = (ID3D11Texture2D*)textureHandle;
-	assert(d3dtex);
+	if (!d3dtex || !dataPtr || !m_Device) { delete[] static_cast<unsigned char*>(dataPtr); return; }
 
 	ID3D11DeviceContext* ctx = NULL;
 	m_Device->GetImmediateContext(&ctx);

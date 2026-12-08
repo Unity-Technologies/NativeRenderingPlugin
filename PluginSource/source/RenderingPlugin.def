@@ -1,5 +1,5 @@
-; file used by Visual Studio plugin builds, mostly for 32-bit
-; to stop mangling our exported function names
+; Module definition file for RenderingPlugin.dll
+; Ensures clean unmangled C exports across x64/Win32 builds
 
 LIBRARY
 
@@ -8,5 +8,27 @@ EXPORTS
    UnityPluginUnload
    SetTimeFromUnity
    SetTextureFromUnity
+   SetTexture2FromUnity
+   SetStreamTextureFromUnity
    SetMeshBuffersFromUnity
    GetRenderEventFunc
+   GetRenderTexture
+   SetRenderTexture
+   IsSwapChainAvailable
+   GetPresentFlags
+   GetSyncInterval
+   GetBackBufferWidth
+   GetBackBufferHeight
+   StartStream
+   StartStreamWithConfig
+   StopStream
+   GetStreamState
+   GetStreamResolution
+   GetActiveDecoderBackend
+   GetStreamStats
+   SetLogCallback
+   SetVideoFilePath
+   StartSaveVideo
+   StopSaveVideo
+   StartTestStream
+   PushTestVideoPacket

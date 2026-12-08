@@ -46,8 +46,8 @@
 		#define SUPPORT_D3D12 1
 	#endif
 #elif UNITY_WIN
-	#define SUPPORT_D3D11 0 // comment this out if you don't have D3D11 header/library files
-	#define SUPPORT_D3D12 1 // comment this out if you don't have D3D12 header/library files
+	#define SUPPORT_D3D11 1 // Direct3D 11 fallback support
+	#define SUPPORT_D3D12 1 // Primary Direct3D 12 support
 	#define SUPPORT_OPENGL_UNIFIED 0
 	#define SUPPORT_OPENGL_CORE 0
 	#define SUPPORT_VULKAN 0 // Requires Vulkan SDK to be installed

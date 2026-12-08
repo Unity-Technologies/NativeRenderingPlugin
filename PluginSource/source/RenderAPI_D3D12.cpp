@@ -1,4 +1,4 @@
-#include "RenderAPI.h"
+﻿#include "RenderAPI.h"
 #include "PlatformBase.h"
 
 #include <cmath>
@@ -292,7 +292,7 @@ static void handle_hr(HRESULT hr, const char* error = "")
 
 struct D3D12MemoryObject
 {
-    ID3D12Resource* resource;
+    ID3D12Resource* resource{};
     void* mapped;
     D3D12_HEAP_TYPE heapType;
     D3D12_RESOURCE_FLAGS resourceFlags;
@@ -329,8 +329,9 @@ public:
     virtual void drawToRenderTexture() override;
     //-----------------------------------------------------------
 
-    virtual void* BeginModifyTexture2(void* textureHandle, int textureWidth, int textureHeight, int* outRowPitch) override;
-    virtual void EndModifyTexture2(void* textureHandle, int textureWidth, int textureHeight, int rowPitch, void* dataPtr) override;
+    void AbortModifyTextureForStream(int index, void*, void*) override;
+    virtual void* BeginModifyTextureForStream(int index, void* textureHandle, int textureWidth, int textureHeight, int* outRowPitch) override;
+    virtual bool EndModifyTextureForStream(int index, void* textureHandle, int textureWidth, int textureHeight, int rowPitch, void* dataPtr) override;
 
     //-----------------------------------------------------------
     // These functions will be called from unity submission thread,
@@ -411,53 +412,55 @@ private:
 
     IUnityGraphicsD3D12v7*         s_d3d12;
 
-    ID3D12Resource*                s_upload_texture;
-    ID3D12Resource*                s_upload_texture2;
-    ID3D12Resource*                s_upload_buffer;
-    ID3D12PipelineState*           m_triangle_pso;
+    struct StreamUploadSlot
+    {
+        ID3D12Resource* uploadBuffer;
+        ID3D12CommandAllocator* cmdAllocator;
+        ID3D12GraphicsCommandList* cmdList;
+        UINT64 fenceValue;
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
+        bool isMapped;
+    };
+    StreamUploadSlot m_textureUploads[2]{};
+    ID3D12Resource*                s_upload_buffer{};
+    ID3D12PipelineState*           m_triangle_pso{};
     D3D12_INPUT_ELEMENT_DESC       m_triangle_layout[2];
-    ID3D12RootSignature*           m_triangle_rootsig;
+    ID3D12RootSignature*           m_triangle_rootsig{};
     D3D12DefaultBufferMemoryObject m_triangle_vertex_buffer;
-    ID3D12DescriptorHeap*          m_triangle_rtv_desc_heap;
-    ID3D12DescriptorHeap*          m_triangle_dsv_desc_heap;
+    ID3D12DescriptorHeap*          m_triangle_rtv_desc_heap{};
+    ID3D12DescriptorHeap*          m_triangle_dsv_desc_heap{};
     DeleteQueue                    m_DeleteQueue;
     MappedVertexBuffers            m_mapped_triangle_vertex_buffers;
 
-    ID3D12DescriptorHeap*          m_texture_rtv_desc_heap;
+    ID3D12DescriptorHeap*          m_texture_rtv_desc_heap{};
     UINT                           m_texture_rtv_desc_size;
-    ID3D12Resource*                m_render_texture_vertex_buffer;
+    ID3D12Resource*                m_render_texture_vertex_buffer{};
     D3D12_VERTEX_BUFFER_VIEW       m_texture_vertex_buffer_view;
-    std::atomic<ID3D12Resource*>   m_render_texture;
-    std::atomic<ID3D12Resource*>   m_plugin_texture;
+    std::atomic<ID3D12Resource*>   m_render_texture{};
+    std::atomic<ID3D12Resource*>   m_plugin_texture{};
     UINT                           m_texture_width  = 256;
     UINT                           m_texture_height = 256;
-    ID3D12CommandAllocator*        m_render_texture_cmd_allocator;
-    ID3D12GraphicsCommandList*     m_render_texture_cmd_list;
-    ID3D12CommandAllocator*        m_plugin_texture_cmd_allocator;
-    ID3D12GraphicsCommandList*     m_plugin_texture_cmd_list;
-    ID3DBlob*                      m_render_texture_root_blob;
-    ID3D12RootSignature*           m_texture_root_sig;
-    ID3D12PipelineState*           m_texture_pso;
+    ID3D12CommandAllocator*        m_render_texture_cmd_allocator{};
+    ID3D12GraphicsCommandList*     m_render_texture_cmd_list{};
+    ID3D12CommandAllocator*        m_plugin_texture_cmd_allocator{};
+    ID3D12GraphicsCommandList*     m_plugin_texture_cmd_list{};
+    ID3DBlob*                      m_render_texture_root_blob{};
+    ID3D12RootSignature*           m_texture_root_sig{};
+    ID3D12PipelineState*           m_texture_pso{};
     std::atomic<bool>              m_are_resources_initialized = false;
 
     UINT64                         m_plugin_texture_fence_value = 0;
-    ID3D12Fence*                   m_plugin_texture_fence;
-    HANDLE                         m_plugin_texture_fence_event;
+    ID3D12Fence*                   m_plugin_texture_fence{};
+    HANDLE                         m_plugin_texture_fence_event{};
 
-    ID3D12CommandAllocator*        m_vertex_copy_cmd_allocator;
-    ID3D12GraphicsCommandList*     m_vertex_copy_cmd_list;
+    ID3D12CommandAllocator*        m_vertex_copy_cmd_allocator{};
+    ID3D12GraphicsCommandList*     m_vertex_copy_cmd_list{};
 
-    ID3D12CommandAllocator*        m_texture_copy_cmd_allocator;
-    ID3D12GraphicsCommandList*     m_texture_copy_cmd_list;
-    ID3D12CommandAllocator*        m_texture2_copy_cmd_allocator;
-    ID3D12GraphicsCommandList*     m_texture2_copy_cmd_list;
 
     UINT64                         m_vertex_copy_fence = 0;
-    UINT64                         m_texture_copy_fence = 0;
-    UINT64                         m_texture2_copy_fence = 0;
     UINT64                         m_render_texture_draw_fence = 0;
 
-    HANDLE                         m_fence_event;
+    HANDLE                         m_fence_event{};
 
     bool                           m_is_render_texture_created_by_unity = false;
 };
@@ -471,8 +474,6 @@ const UINT kNodeMask = 0;
 
 RenderAPI_D3D12::RenderAPI_D3D12()
     : s_d3d12(NULL)
-    , s_upload_texture(NULL)
-    , s_upload_texture2(NULL)
     , s_upload_buffer(NULL)
     , m_triangle_pso(NULL)
     , m_triangle_rootsig(NULL)
@@ -488,7 +489,7 @@ RenderAPI_D3D12::RenderAPI_D3D12()
 
 UINT64 CalcByteAlignedValue(unsigned int byteSize, unsigned int byteAlignment)
 {
-    UINT byteAlignmentMinusOne = byteAlignment - 2;
+    UINT byteAlignmentMinusOne = byteAlignment - 1;
     return (byteSize + byteAlignmentMinusOne) & ~byteAlignmentMinusOne;
 }
 
@@ -694,12 +695,12 @@ bool RenderAPI_D3D12::get_upload_resource(ID3D12Resource** outResource, UINT64 s
     if (resource)
     {
         D3D12_RESOURCE_DESC desc = resource->GetDesc();
-        if (desc.Width == size)
+        if (desc.Width >= size)
             return true;
         else
         {
             resource->Release();
-            return false;
+            resource = nullptr;
         }
     }
 
@@ -1065,19 +1066,19 @@ void RenderAPI_D3D12::initialize_and_create_resources()
     handle_hr(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, m_plugin_texture_cmd_allocator, nullptr, IID_PPV_ARGS(&m_plugin_texture_cmd_list)),
             "Failed to create cmd list for render texture2\n");
 
-    handle_hr(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&m_texture_copy_cmd_allocator)),
+    handle_hr(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&m_textureUploads[0].cmdAllocator)),
               "Failed to create cmd allocator for texture copy\n");
 
-    handle_hr(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&m_texture2_copy_cmd_allocator)),
+    handle_hr(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&m_textureUploads[1].cmdAllocator)),
         "Failed to create cmd allocator for texture copy\n");
 
     handle_hr(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&m_vertex_copy_cmd_allocator)),
               "Failed to create cmd allocator for vertex copy\n");
 
-    handle_hr(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, m_texture_copy_cmd_allocator, nullptr, IID_PPV_ARGS(&m_texture_copy_cmd_list)),
+    handle_hr(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, m_textureUploads[0].cmdAllocator, nullptr, IID_PPV_ARGS(&m_textureUploads[0].cmdList)),
              "Failed to create texture copy cmd list\n");
 
-    handle_hr(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, m_texture2_copy_cmd_allocator, nullptr, IID_PPV_ARGS(&m_texture2_copy_cmd_list)),
+    handle_hr(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, m_textureUploads[1].cmdAllocator, nullptr, IID_PPV_ARGS(&m_textureUploads[1].cmdList)),
         "Failed to create texture copy cmd list\n");
 
     handle_hr(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, m_vertex_copy_cmd_allocator, nullptr, IID_PPV_ARGS(&m_vertex_copy_cmd_list)),
@@ -1086,19 +1087,19 @@ void RenderAPI_D3D12::initialize_and_create_resources()
     handle_hr(device->CreateFence(m_plugin_texture_fence_value, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_plugin_texture_fence)),
              "Failed to create fence for plugin texture");
 
-    m_texture_copy_cmd_allocator->SetName(L"texture copy cmd allocator");
-    m_texture2_copy_cmd_allocator->SetName(L"texture2 copy cmd allocator");
+    m_textureUploads[0].cmdAllocator->SetName(L"texture copy cmd allocator");
+    m_textureUploads[1].cmdAllocator->SetName(L"texture2 copy cmd allocator");
     m_vertex_copy_cmd_allocator->SetName(L"vertex copy cmd allocator");
     m_render_texture_cmd_allocator->SetName(L"render texture cmd allocator");
 
     m_vertex_copy_cmd_list->SetName(L"vertex copy cmd list");
-    m_texture_copy_cmd_list->SetName(L"texture copy cmd list");
-    m_texture2_copy_cmd_list->SetName(L"texture2 copy cmd list");
+    m_textureUploads[0].cmdList->SetName(L"texture copy cmd list");
+    m_textureUploads[1].cmdList->SetName(L"texture2 copy cmd list");
     m_render_texture_cmd_list->SetName(L"render texture cmd list");
 
     handle_hr(m_vertex_copy_cmd_list->Close(), "Failed to close cmd list for vertex copy\n");
-    handle_hr(m_texture_copy_cmd_list->Close(), "Failed to close cmd list for texture copy\n");
-    handle_hr(m_texture2_copy_cmd_list->Close(), "Failed to close cmd list for texture2 copy\n");
+    handle_hr(m_textureUploads[0].cmdList->Close(), "Failed to close cmd list for texture copy\n");
+    handle_hr(m_textureUploads[1].cmdList->Close(), "Failed to close cmd list for texture2 copy\n");
     handle_hr(m_render_texture_cmd_list->Close(), "Failed to close cmd list for render texture\n");
     handle_hr(m_plugin_texture_cmd_list->Close(), "Failed to close cmd list for plugin texture\n");
 
@@ -1150,15 +1151,20 @@ void RenderAPI_D3D12::release_resources()
     SAFE_RELEASE(m_triangle_rootsig);
     SAFE_RELEASE(m_triangle_rtv_desc_heap);
     SAFE_RELEASE(m_triangle_dsv_desc_heap);
-    SAFE_RELEASE(s_upload_texture);
-    SAFE_RELEASE(s_upload_texture2);
+    for (int i = 0; i < 2; ++i)
+    {
+        auto& slot = m_textureUploads[i];
+        if (slot.fenceValue) wait_for_unity_frame_fence(slot.fenceValue);
+        AbortModifyTextureForStream(i, nullptr, nullptr);
+        SAFE_RELEASE(slot.uploadBuffer);
+        SAFE_RELEASE(slot.cmdList);
+        SAFE_RELEASE(slot.cmdAllocator);
+        slot.fenceValue = 0;
+    }
+    SAFE_RELEASE(m_plugin_texture_fence);
     SAFE_RELEASE(s_upload_buffer);
     SAFE_RELEASE(m_vertex_copy_cmd_list);
-    SAFE_RELEASE(m_texture_copy_cmd_list);
-    SAFE_RELEASE(m_texture2_copy_cmd_list);
     SAFE_RELEASE(m_vertex_copy_cmd_allocator);
-    SAFE_RELEASE(m_texture_copy_cmd_allocator);
-    SAFE_RELEASE(m_texture2_copy_cmd_allocator);
 
     if (ID3D12Resource* plugin_texture = m_plugin_texture.load())
     {
@@ -1166,11 +1172,14 @@ void RenderAPI_D3D12::release_resources()
         m_plugin_texture = nullptr;
     }
 
-    CloseHandle(m_fence_event);
-    CloseHandle(m_plugin_texture_fence_event);
+    if (m_fence_event) CloseHandle(m_fence_event);
+    m_fence_event = nullptr;
+    if (m_plugin_texture_fence_event) CloseHandle(m_plugin_texture_fence_event);
+    m_plugin_texture_fence_event = nullptr;
 
     garbage_collect(true);
     m_mapped_triangle_vertex_buffers.clear();
+    m_are_resources_initialized = false;
 }
 
 void RenderAPI_D3D12::record_draw_cmd_list(ID3D12CommandAllocator* cmd_alloc, ID3D12GraphicsCommandList* cmd, ID3D12RootSignature* rootsig, D3D12_CPU_DESCRIPTOR_HANDLE rtv_handle, D3D12_VERTEX_BUFFER_VIEW* vbview, const float* world_matrix, D3D12_VIEWPORT* viewport, ID3D12PipelineState* pso, ID3D12Resource* target, D3D12_RESOURCE_STATES target_state)
@@ -1245,7 +1254,7 @@ ID3D12Resource* RenderAPI_D3D12::create_render_texture()
     render_texture_heap_props.CreationNodeMask = 1;
     render_texture_heap_props.VisibleNodeMask = 1;
 
-    ID3D12Resource* pRendertex;
+    ID3D12Resource* pRendertex{};
     handle_hr(device->CreateCommittedResource(&render_texture_heap_props, D3D12_HEAP_FLAG_NONE, &render_texture_desc, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&pRendertex)),
               "Failed to create a render texture\n");
 
@@ -1383,117 +1392,100 @@ DXGI_FORMAT RenderAPI_D3D12::typeless_fmt_to_typed(DXGI_FORMAT format)
      }
 }
 
-void* RenderAPI_D3D12::BeginModifyTexture(void* textureHandle, int textureWidth, int textureHeight, int* outRowPitch)
+void* RenderAPI_D3D12::BeginModifyTexture(void* handle, int w, int h, int* pitch)
 {
-    wait_for_unity_frame_fence(m_texture_copy_fence);
-
-    // Fill data
-    // Clamp to minimum rowPitch of RGBA32
-    *outRowPitch = static_cast<int>(max(align_pow2(textureWidth * 4), 256));
-    const UINT64 kDataSize = get_aligned_size(textureWidth, textureHeight, 4, *outRowPitch);
-    if (!get_upload_resource(&s_upload_texture, kDataSize, D3D12_UPLOAD_HEAP_TEXTURE_BUFFER_NAME))
-        return NULL;
-
-    void* mapped = NULL;
-    s_upload_texture->Map(0, NULL, &mapped);
-    return mapped;
+    return BeginModifyTextureForStream(0, handle, w, h, pitch);
 }
 
-void* RenderAPI_D3D12::BeginModifyTexture2(void* textureHandle, int textureWidth, int textureHeight, int* outRowPitch)
+void RenderAPI_D3D12::EndModifyTexture(void* handle, int w, int h, int pitch, void* data)
 {
-    // 기존 텍스처 수정과 동일하게, 동기화를 위한 대기 호출
-    wait_for_unity_frame_fence(m_texture2_copy_fence);
-    //std::cout << "[insta360][debug] BeginModifyTexture2 wait_for_unity_frame_fence 통과" << std::endl;
-
-    // RGBA32 기준 최소 rowPitch 계산 (기존 코드와 동일)
-    *outRowPitch = static_cast<int>(max(align_pow2(textureWidth * 4), 256));
-    const UINT64 kDataSize = get_aligned_size(textureWidth, textureHeight, 4, *outRowPitch);
-    if (!get_upload_resource(&s_upload_texture2, kDataSize, D3D12_UPLOAD_HEAP_TEXTURE2_BUFFER_NAME))
-        return NULL;
-
-    void* mapped = NULL;
-    s_upload_texture2->Map(0, NULL, &mapped);
-    return mapped;
+    EndModifyTextureForStream(0, handle, w, h, pitch, data);
 }
 
-void RenderAPI_D3D12::EndModifyTexture(void* textureHandle, int textureWidth, int textureHeight, int rowPitch, void* dataPtr)
+void* RenderAPI_D3D12::BeginModifyTextureForStream(int index, void* handle, int w, int h, int* pitch)
 {
-    ID3D12Device* device = s_d3d12->GetDevice();
+    if (index < 0 || index >= 2 || !handle || !pitch || !s_d3d12 || !m_are_resources_initialized || w <= 0 || h <= 0)
+        return nullptr;
+    auto& slot = m_textureUploads[index];
+    auto desc = static_cast<ID3D12Resource*>(handle)->GetDesc();
+    if (slot.isMapped || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Width != UINT64(w) || desc.Height != UINT(h))
+        return nullptr;
+    wait_for_unity_frame_fence(slot.fenceValue);
+    UINT64 requiredBytes = 0, rowBytes = 0;
+    UINT rows = 0;
+    s_d3d12->GetDevice()->GetCopyableFootprints(&desc, 0, 1, 0, &slot.footprint, &rows, &rowBytes, &requiredBytes);
+    if (rows != UINT(h) || rowBytes != UINT64(w) * 4 || desc.SampleDesc.Count != 1 ||
+        !get_upload_resource(&slot.uploadBuffer, requiredBytes, D3D12_UPLOAD_HEAP_TEXTURE_BUFFER_NAME))
+        return nullptr;
+    void* data = nullptr;
+    D3D12_RANGE readRange{0, 0};
+    if (FAILED(slot.uploadBuffer->Map(0, &readRange, &data))) return nullptr;
+    slot.isMapped = true;
+    *pitch = static_cast<int>(slot.footprint.Footprint.RowPitch);
+    return data;
+}
 
-    const UINT64 kDataSize = get_aligned_size(textureWidth, textureHeight, 4, rowPitch);
-    if (!get_upload_resource(&s_upload_texture, kDataSize, D3D12_UPLOAD_HEAP_TEXTURE_BUFFER_NAME))
-        return;
+void RenderAPI_D3D12::AbortModifyTextureForStream(int index, void*, void*)
+{
+    if (index < 0 || index >= 2) return;
+    auto& slot = m_textureUploads[index];
+    if (slot.isMapped && slot.uploadBuffer) slot.uploadBuffer->Unmap(0, nullptr);
+    slot.isMapped = false;
+}
 
-    s_upload_texture->Unmap(0, 0);
+bool RenderAPI_D3D12::EndModifyTextureForStream(int index, void* handle, int, int, int, void*)
+{
+    if (index < 0 || index >= 2) return false;
+    auto& slot = m_textureUploads[index];
+    if (!slot.isMapped) return false;
+    AbortModifyTextureForStream(index, handle, nullptr);
+    if (!handle || !s_d3d12 || !slot.cmdAllocator || !slot.uploadBuffer) return false;
 
-    ID3D12Resource* resource = (ID3D12Resource*)textureHandle;
-    D3D12_RESOURCE_DESC desc = resource->GetDesc();
-    assert(desc.Width == textureWidth);
-    assert(desc.Height == textureHeight);
+    if (!slot.cmdList)
+    {
+        if (FAILED(s_d3d12->GetDevice()->CreateCommandList(
+                0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.cmdAllocator, nullptr, IID_PPV_ARGS(&slot.cmdList))))
+            return false;
+        if (FAILED(slot.cmdList->Close()))
+        {
+            SAFE_RELEASE(slot.cmdList);
+            return false;
+        }
+    }
 
+    auto* resource = static_cast<ID3D12Resource*>(handle);
     D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
-    srcLoc.pResource = s_upload_texture;
+    srcLoc.pResource = slot.uploadBuffer;
     srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    device->GetCopyableFootprints(&desc, 0, 1, 0, &srcLoc.PlacedFootprint, nullptr, nullptr, nullptr);
+    srcLoc.PlacedFootprint = slot.footprint;
 
     D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
     dstLoc.pResource = resource;
     dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     dstLoc.SubresourceIndex = 0;
 
-    m_texture_copy_cmd_allocator->Reset();
-    m_texture_copy_cmd_list->Reset(m_texture_copy_cmd_allocator, nullptr);
-    transition_barrier(m_texture_copy_cmd_list, resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-    m_texture_copy_cmd_list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
-    transition_barrier(m_texture_copy_cmd_list, resource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
-    m_texture_copy_cmd_list->Close();
+    if (FAILED(slot.cmdAllocator->Reset())) return false;
+    if (FAILED(slot.cmdList->Reset(slot.cmdAllocator, nullptr)))
+    {
+        SAFE_RELEASE(slot.cmdList);
+        return false;
+    }
+    transition_barrier(slot.cmdList, resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    slot.cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+    transition_barrier(slot.cmdList, resource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+    if (FAILED(slot.cmdList->Close()))
+    {
+        SAFE_RELEASE(slot.cmdList);
+        return false;
+    }
 
     UnityGraphicsD3D12ResourceState resource_states = {};
     resource_states.resource = resource;
     resource_states.expected = D3D12_RESOURCE_STATE_COMMON;
     resource_states.current = D3D12_RESOURCE_STATE_COMMON;
 
-    m_texture_copy_fence = submit_cmd_to_unity_worker(m_texture_copy_cmd_list, &resource_states, 1);
-}
-
-void RenderAPI_D3D12::EndModifyTexture2(void* textureHandle, int textureWidth, int textureHeight, int rowPitch, void* dataPtr)
-{
-    ID3D12Device* device = s_d3d12->GetDevice();
-
-    const UINT64 kDataSize = get_aligned_size(textureWidth, textureHeight, 4, rowPitch);
-    if (!get_upload_resource(&s_upload_texture2, kDataSize, D3D12_UPLOAD_HEAP_TEXTURE2_BUFFER_NAME))
-        return;
-
-    s_upload_texture2->Unmap(0, 0);
-
-    ID3D12Resource* resource = (ID3D12Resource*)textureHandle;
-    D3D12_RESOURCE_DESC desc = resource->GetDesc();
-    assert(desc.Width == textureWidth);
-    assert(desc.Height == textureHeight);
-
-    D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
-    srcLoc.pResource = s_upload_texture2;
-    srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    device->GetCopyableFootprints(&desc, 0, 1, 0, &srcLoc.PlacedFootprint, nullptr, nullptr, nullptr);
-
-    D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
-    dstLoc.pResource = resource;
-    dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    dstLoc.SubresourceIndex = 0;
-
-    m_texture2_copy_cmd_allocator->Reset();
-    m_texture2_copy_cmd_list->Reset(m_texture2_copy_cmd_allocator, nullptr);
-    transition_barrier(m_texture2_copy_cmd_list, resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-    m_texture2_copy_cmd_list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
-    transition_barrier(m_texture2_copy_cmd_list, resource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
-    m_texture2_copy_cmd_list->Close();
-
-    UnityGraphicsD3D12ResourceState resource_states = {};
-    resource_states.resource = resource;
-    resource_states.expected = D3D12_RESOURCE_STATE_COMMON;
-    resource_states.current = D3D12_RESOURCE_STATE_COMMON;
-
-    m_texture2_copy_fence = submit_cmd_to_unity_worker(m_texture2_copy_cmd_list, &resource_states, 1);
+    slot.fenceValue = submit_cmd_to_unity_worker(slot.cmdList, &resource_states, 1);
+    return true;
 }
 
 void* RenderAPI_D3D12::BeginModifyVertexBuffer(void* bufferHandle, size_t* outBufferSize)

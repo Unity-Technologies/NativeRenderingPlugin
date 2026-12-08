@@ -1,4 +1,4 @@
-// Example low level rendering Unity plugin
+﻿// Example low level rendering Unity plugin
 #include "RenderingPluginInterface.h"
 
 #include "PlatformBase.h"
@@ -9,36 +9,11 @@
 #include <vector>
 
 
-#include <queue>
+#include "FrameQueue.h"
+#include "PluginLog.h"
+#include <chrono>
+#include <cstring>
 #include <mutex>
-
-#include <iostream>
-
-static std::queue<BGRDataItem> g_BGRDataQueueFront;
-static std::queue<BGRDataItem> g_BGRDataQueueBack;
-static std::mutex g_BGRDataQueueMutexFront;
-static std::mutex g_BGRDataQueueMutexBack;
-
-void QueueBGRData(Npp8u* bgrData, int width, int height, int stride, int idx)
-{
-	BGRDataItem item = { bgrData, width, height, stride, idx};
-	if (idx == 0)
-	{
-		std::lock_guard<std::mutex> lock(g_BGRDataQueueMutexFront);
-		g_BGRDataQueueFront.push(item);
-	}
-	else if (idx == 1)
-	{
-		std::lock_guard<std::mutex> lock(g_BGRDataQueueMutexBack);
-		g_BGRDataQueueBack.push(item);
-	}
-	else {
-		std::cout << "[insta360][error] wrong idx: " << idx << "\n";
-	}
-}
-
-// --------------------------------------------------------------------------
-// SetTimeFromUnity, an example function we export which is called by one of the scripts.
 
 static float g_Time;
 
@@ -49,37 +24,26 @@ extern "C" void UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API SetTimeFromUnity (flo
 // --------------------------------------------------------------------------
 // SetTextureFromUnity, an example function we export which is called by one of the scripts.
 
-static void* g_TextureHandleFront = NULL;
-static int   g_TextureWidth  = 0;
-static int   g_TextureHeight = 0;
-// added by CHS
-static void* g_TextureHandleBack = NULL;
-static int   g_TextureWidth2 = 0;
-static int   g_TextureHeight2 = 0;
+struct RegisteredTexture { void* handle; int width; int height; };
+static RegisteredTexture g_StreamTextures[INSTA360_STREAM_COUNT]{};
+static std::mutex g_TextureMutex;
 
-extern "C" void UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API SetTextureFromUnity(void* textureHandle, int w, int h)
+void UNITY_INTERFACE_API SetStreamTextureFromUnity(int index, void* handle, int w, int h)
 {
-	// A script calls this at initialization time; just remember the texture pointer here.
-	// Will update texture pixels each frame from the plugin rendering event (texture update
-	// needs to happen on the rendering thread).
-	g_TextureHandleFront = textureHandle;
-	g_TextureWidth = w;
-	g_TextureHeight = h;
+    if (index < 0 || index >= INSTA360_STREAM_COUNT) return;
+    std::lock_guard<std::mutex> lock(g_TextureMutex);
+    g_StreamTextures[index] = {handle, w, h};
 }
 
-extern "C" void UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API SetTexture2FromUnity(void* textureHandle, int w, int h)
+void UNITY_INTERFACE_API SetTextureFromUnity(void* handle, int w, int h)
 {
-	// A script calls this at initialization time; just remember the texture pointer here.
-	// Will update texture pixels each frame from the plugin rendering event (texture update
-	// needs to happen on the rendering thread).
-	g_TextureHandleBack = textureHandle;
-	g_TextureWidth2 = w;
-	g_TextureHeight2 = h;
+    SetStreamTextureFromUnity(0, handle, w, h);
 }
 
-
-// --------------------------------------------------------------------------
-// SetMeshBuffersFromUnity, an example function we export which is called by one of the scripts.
+void UNITY_INTERFACE_API SetTexture2FromUnity(void* handle, int w, int h)
+{
+    SetStreamTextureFromUnity(1, handle, w, h);
+}
 
 static void* g_VertexBufferHandle = NULL;
 static int g_VertexBufferVertexCount;
@@ -156,7 +120,10 @@ extern "C" void	UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API UnityPluginLoad(IUnit
 
 extern "C" void UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API UnityPluginUnload()
 {
-	s_Graphics->UnregisterDeviceEventCallback(OnGraphicsDeviceEvent);
+	if (s_Graphics) s_Graphics->UnregisterDeviceEventCallback(OnGraphicsDeviceEvent);
+    OnGraphicsDeviceEvent(kUnityGfxDeviceEventShutdown);
+    s_Graphics = nullptr;
+    s_UnityInterfaces = nullptr;
 }
 
 #if UNITY_WEBGL
@@ -201,239 +168,66 @@ static void UNITY_INTERFACE_API OnGraphicsDeviceEvent(UnityGfxDeviceEventType ev
 	// Cleanup graphics API implementation upon shutdown
 	if (eventType == kUnityGfxDeviceEventShutdown)
 	{
-		delete s_CurrentAPI;
+		ShutdownInsta360Plugin();
+        std::lock_guard<std::mutex> lock(g_TextureMutex);
+        for (auto& texture : g_StreamTextures) texture = {};
+        delete s_CurrentAPI;
 		s_CurrentAPI = NULL;
 		s_DeviceType = kUnityGfxRendererNull;
 	}
 }
 
-void UpdateFrontTextureFromBGRDataCPU(Npp8u* bgrData, int width, int height, int stride)
+static void UpdateStreamTexture(int index)
 {
-	//std::cout << "[insta360][debug] UpdateFrontTextureFromBGRDataCPU 호출됨" << std::endl;
-	//	<< width << ", height: " << height << ", stride: " << stride << "\n";
-
-	size_t dataSize = width * height * 3;  // 3채널 BGR 데이터 크기
-	//std::cout << "[insta360][debug] 계산된 데이터 사이즈: " << dataSize << "\n";
-
-	unsigned char* hostBGR = (unsigned char*)malloc(dataSize);
-	if (!hostBGR)
-	{
-		std::cout << "[insta360][error] 호스트 버퍼 할당 실패" << "\n";
-		return;
-	}
-
-	void* textureHandle = g_TextureHandleFront;
-	//std::cout << "[insta360][debug] g_TextureHandleFront = " << textureHandle << "\n";
-	if (!textureHandle || !s_CurrentAPI)
-	{
-		std::cout << "[insta360][error] Texture handle 또는 RenderAPI가 유효하지 않음" << "\n";
-		free(hostBGR);
-		return;
-	}
-
-	int textureRowPitch = 0;
-	//std::cout << "[insta360][debug] BeginModifyTexture 호출 전" << "\n";
-	void* textureDataPtr = s_CurrentAPI->BeginModifyTexture(textureHandle, width, height, &textureRowPitch);
-	if (!textureDataPtr)
-	{
-		std::cout << "[insta360][error] BeginModifyTexture 실패" << "\n";
-		free(hostBGR);
-		return;
-	}
-	//std::cout << "[insta360][debug] BeginModifyTexture 성공 - Row Pitch: " << textureRowPitch << "\n";
-
-	cudaError_t cudaStatus = cudaMemcpy(hostBGR, bgrData, dataSize, cudaMemcpyDeviceToHost);;
-	if (cudaStatus != cudaSuccess)
-	{
-		std::cout << "[insta360][error] cudaMemcpyDeviceToHost 실패, error code: "
-			<< cudaStatus << "\n";
-		free(hostBGR);
-		return;
-	}
-
-	memset(textureDataPtr, 0, height * textureRowPitch);
-	//std::cout << "[insta360][debug] Texture 메모리 클리어 완료" << "\n";
-
-	// BGR -> RGBA 변환
-	unsigned char* dstPtr = (unsigned char*)textureDataPtr;
-	for (int y = 0; y < height; ++y)
-	{
-		unsigned char* dstRow = dstPtr + y * width * 4;
-		unsigned char* srcRow = hostBGR + (height - 1 - y) * width * 3;
-		for (int x = 0; x < width; ++x)
-		{
-			dstRow[x * 4 + 0] = srcRow[x * 3 + 0]; // Red
-			dstRow[x * 4 + 1] = srcRow[x * 3 + 1]; // Green
-			dstRow[x * 4 + 2] = srcRow[x * 3 + 2]; // Blue
-			dstRow[x * 4 + 3] = 255;               // Alpha
-		}
-	}
-
-	s_CurrentAPI->EndModifyTexture(textureHandle, width, height, textureRowPitch, textureDataPtr);
-	//std::cout << "[insta360][debug] EndModifyTexture 호출 완료" << "\n";
-
-	free(hostBGR);
-}
-
-void UpdateBackTextureFromBGRDataCPU(Npp8u* bgrData, int width, int height, int stride)
-{
-	//std::cout << "[insta360][debug] UpdateBackTextureFromBGRDataCPU 호출됨" << std::endl;
-	//	<< width << ", height: " << height << ", stride: " << stride << "\n";
-
-	size_t dataSize = width * height * 3;  // 3채널 BGR 데이터 크기
-	//std::cout << "[insta360][debug] 계산된 데이터 사이즈: " << dataSize << "\n";
-
-	unsigned char* hostBGR = (unsigned char*)malloc(dataSize);
-	if (!hostBGR)
-	{
-		std::cout << "[insta360][error] 호스트 버퍼 할당 실패" << "\n";
-		return;
-	}
-
-	void* textureHandle = g_TextureHandleBack;
-	//std::cout << "[insta360][debug] g_TextureHandleFront = " << textureHandle << "\n";
-	if (!textureHandle || !s_CurrentAPI)
-	{
-		std::cout << "[insta360][error] Texture handle 또는 RenderAPI가 유효하지 않음" << "\n";
-		free(hostBGR);
-		return;
-	}
-
-	int textureRowPitch = 0;
-	//std::cout << "[insta360][debug] BeginModifyTexture2 호출 전" << "\n";
-	void* textureDataPtr = s_CurrentAPI->BeginModifyTexture2(textureHandle, width, height, &textureRowPitch);
-	if (!textureDataPtr)
-	{
-		std::cout << "[insta360][error] BeginModifyTexture 실패" << "\n";
-		free(hostBGR);
-		return;
-	}
-	//std::cout << "[insta360][debug] BeginModifyTexture2 성공 - Row Pitch: " << textureRowPitch << "\n";
-
-	cudaError_t cudaStatus = cudaMemcpy(hostBGR, bgrData, dataSize, cudaMemcpyDeviceToHost);;
-	if (cudaStatus != cudaSuccess)
-	{
-		std::cout << "[insta360][error] cudaMemcpyDeviceToHost 실패, error code: "
-			<< cudaStatus << "\n";
-		free(hostBGR);
-		return;
-	}
-
-	memset(textureDataPtr, 0, height * textureRowPitch);
-	//std::cout << "[insta360][debug] Texture 메모리 클리어 완료" << "\n";
-
-	// BGR -> RGBA 변환
-	unsigned char* dstPtr = (unsigned char*)textureDataPtr;
-	for (int y = 0; y < height; ++y)
-	{
-		unsigned char* dstRow = dstPtr + y * width * 4;
-		unsigned char* srcRow = hostBGR + (height - 1 - y) * width * 3;
-		for (int x = 0; x < width; ++x)
-		{
-			dstRow[x * 4 + 0] = srcRow[x * 3 + 0]; // Red
-			dstRow[x * 4 + 1] = srcRow[x * 3 + 1]; // Green
-			dstRow[x * 4 + 2] = srcRow[x * 3 + 2]; // Blue
-			dstRow[x * 4 + 3] = 255;               // Alpha
-		}
-	}
-
-	s_CurrentAPI->EndModifyTexture2(textureHandle, width, height, textureRowPitch, textureDataPtr);
-	//std::cout << "[insta360][debug] EndModifyTexture2 호출 완료" << "\n";
-
-	free(hostBGR);
-}
-
-static void drawToPluginTexture()
-{
-	s_CurrentAPI->drawToPluginTexture();
-}
-
-static void drawToRenderTexture()
-{
-	s_CurrentAPI->drawToRenderTexture();
+    RegisteredTexture texture;
+    {
+        std::lock_guard<std::mutex> lock(g_TextureMutex);
+        texture = g_StreamTextures[index];
+    }
+    if (!texture.handle || texture.width <= 0 || texture.height <= 0) return;
+    auto* queue = GetStreamFrameQueue(index);
+    auto frame = queue ? queue->TryPopLatest() : nullptr;
+    if (!frame) return;
+    if (texture.width != frame->width || texture.height != frame->height)
+    {
+        using Clock = std::chrono::steady_clock;
+        static Clock::time_point nextWarning[INSTA360_STREAM_COUNT];
+        auto now = Clock::now();
+        if (now >= nextWarning[index])
+        {
+            nextWarning[index] = now + std::chrono::seconds(2);
+            LogMessage(INSTA360_LOG_WARNING, "Stream %d needs a %dx%d texture", index, frame->width, frame->height);
+        }
+        queue->Recycle(std::move(frame));
+        return;
+    }
+    int pitch = 0;
+    auto* dst = static_cast<unsigned char*>(s_CurrentAPI->BeginModifyTextureForStream(index, texture.handle, texture.width, texture.height, &pitch));
+    if (dst)
+    {
+        const size_t rowBytes = size_t(texture.width) * 4;
+        if (pitch <= 0 || frame->stride <= 0 || size_t(pitch) < rowBytes || size_t(frame->stride) < rowBytes ||
+            frame->rgbaData.size() / frame->height < size_t(frame->stride))
+            s_CurrentAPI->AbortModifyTextureForStream(index, texture.handle, dst);
+        else
+        {
+            if (pitch == frame->stride && size_t(pitch) == rowBytes)
+                std::memcpy(dst, frame->rgbaData.data(), rowBytes * texture.height);
+            else
+                for (int y = 0; y < texture.height; ++y)
+                    std::memcpy(dst + size_t(y) * pitch, frame->rgbaData.data() + size_t(y) * frame->stride, rowBytes);
+            if (s_CurrentAPI->EndModifyTextureForStream(index, texture.handle, texture.width, texture.height, pitch, dst))
+                NotifyFrameRendered(index);
+        }
+    }
+    queue->Recycle(std::move(frame));
 }
 
 static void UNITY_INTERFACE_API OnRenderEvent(int eventID)
 {
-	// Unknown / unsupported graphics device type? Do nothing
-	if (s_CurrentAPI == NULL)
-		return;
-
-	if (eventID == 1)
-	{
-        //drawToRenderTexture();
-        //DrawColoredTriangle();
-        //ModifyTexturePixels();
-        //ModifyVertexBuffer();
-
-		// front 스트림 처리
-		BGRDataItem frontImage;
-		bool frontAvailable = false;
-		{
-			std::lock_guard<std::mutex> lock(g_BGRDataQueueMutexFront);
-			if (!g_BGRDataQueueFront.empty())
-			{
-				frontImage = g_BGRDataQueueFront.front();
-				g_BGRDataQueueFront.pop();
-				frontAvailable = true;
-			}
-		}
-		// 락 해제 후, 오래 걸리는 업데이트 수행
-		if (frontAvailable)
-		{
-			UpdateFrontTextureFromBGRDataCPU(frontImage.data, frontImage.width, frontImage.height, frontImage.stride);
-			nppiFree(frontImage.data);
-		}
-
-		// back 스트림 처리
-		BGRDataItem backImage;
-		bool backAvailable = false;
-		{
-			std::lock_guard<std::mutex> lock(g_BGRDataQueueMutexBack);
-			if (!g_BGRDataQueueBack.empty())
-			{
-				backImage = g_BGRDataQueueBack.front();
-				g_BGRDataQueueBack.pop();
-				backAvailable = true;
-			}
-		}
-		if (backAvailable)
-		{
-			UpdateBackTextureFromBGRDataCPU(backImage.data, backImage.width, backImage.height, backImage.stride);
-			nppiFree(backImage.data);
-		}
-	}
-
-	if (eventID == 2)
-	{
-		// d3d12만을 위한 코드로, 플러그인이 관리, 출력하는 텍스처를 위한 함수이므로 현재 우리에겐 필요없음
-		//drawToPluginTexture();
-	}
-
-	//if (eventID == 3)
-	//{
-	//	std::lock_guard<std::mutex> lock(g_BGRDataQueueMutexBack);
-	//	if (!g_BGRDataQueueBack.empty())
-	//	{
-	//		BGRDataItem backImage = g_BGRDataQueueBack.front();
-	//		g_BGRDataQueueBack.pop();
-	//		/*std::cout << "[insta360][debug] Processing back image: "
-	//			<< backImage.width << "x" << backImage.height
-	//			<< ", stride: " << backImage.stride << "\n";*/
-	//		UpdateBackTextureFromBGRDataCPU(backImage.data, backImage.width, backImage.height, backImage.stride);
-	//		nppiFree(backImage.data);
-	//	}
-	//}
-
-	//if (eventID == 4)
-	//{
-	//	drawToPluginTexture2();
-	//}
-
+    if (s_CurrentAPI && eventID == 1)
+        for (int i = 0; i < INSTA360_STREAM_COUNT; ++i) UpdateStreamTexture(i);
 }
-
-// --------------------------------------------------------------------------
-// `RenderEventFunc, an example function we export which is used to get a rendering event callback function.
 
 extern "C" UnityRenderingEvent UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API GetRenderEventFunc()
 {
@@ -446,35 +240,35 @@ extern "C" UnityRenderingEvent UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API GetRen
 
 extern "C" UNITY_INTERFACE_EXPORT void* UNITY_INTERFACE_API GetRenderTexture()
 {
-	return s_CurrentAPI->getRenderTexture();
+	return s_CurrentAPI ? s_CurrentAPI->getRenderTexture() : 0;
 }
 
 extern "C" UNITY_INTERFACE_EXPORT void UNITY_INTERFACE_API SetRenderTexture(UnityRenderBuffer rb)
 {
-	s_CurrentAPI->setRenderTextureResource(rb);
+	if (s_CurrentAPI) s_CurrentAPI->setRenderTextureResource(rb);
 }
 
 extern "C" UNITY_INTERFACE_EXPORT bool UNITY_INTERFACE_API IsSwapChainAvailable()
 {
-	return s_CurrentAPI->isSwapChainAvailable();
+	return s_CurrentAPI ? s_CurrentAPI->isSwapChainAvailable() : 0;
 }
 
 extern "C" UNITY_INTERFACE_EXPORT unsigned int UNITY_INTERFACE_API GetPresentFlags()
 {
-	return s_CurrentAPI->getPresentFlags();
+	return s_CurrentAPI ? s_CurrentAPI->getPresentFlags() : 0;
 }
 
 extern "C" UNITY_INTERFACE_EXPORT unsigned int UNITY_INTERFACE_API GetSyncInterval()
 {
-	return s_CurrentAPI->getSyncInterval();
+	return s_CurrentAPI ? s_CurrentAPI->getSyncInterval() : 0;
 }
 
 extern "C" UNITY_INTERFACE_EXPORT unsigned int UNITY_INTERFACE_API GetBackBufferWidth()
 {
-	return s_CurrentAPI->getBackbufferHeight();
+	return s_CurrentAPI ? s_CurrentAPI->getBackbufferWidth() : 0;
 }
 
 extern "C" UNITY_INTERFACE_EXPORT unsigned int UNITY_INTERFACE_API GetBackBufferHeight()
 {
-	return s_CurrentAPI->getBackbufferWidth();
+	return s_CurrentAPI ? s_CurrentAPI->getBackbufferHeight() : 0;
 }
